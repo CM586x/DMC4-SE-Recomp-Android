@@ -100,3 +100,10 @@ extern void (*rt_guest_window_hook)(void *base, uint64_t size);
 size_t w_len(const uint16_t *s);
 void w_to_utf8(const uint16_t *s, char *out, size_t n);
 void utf8_to_w(const char *s, uint16_t *out, size_t n);
+
+// Mobile big.LITTLE CPU topology & thread scheduling helpers (kernel32.c)
+void rt_cpu_init_topology(void);
+int  rt_cpu_is_hybrid(void);
+void rt_cpu_pin_big(void);
+void rt_cpu_pin_little(void);
+int  rt_get_job_worker_tids(int32_t *out, int max_out);

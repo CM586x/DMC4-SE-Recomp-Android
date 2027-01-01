@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "com32.h"
 // kernel32 for 32-bit guests: handles, synchronization, threads, files (with overlapped and ReadFileEx/APC I/O),
 // memory, time, INI files.
@@ -10,6 +13,11 @@
 #include <fnmatch.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#ifdef __linux__
+#include <sched.h>
+#include <sys/syscall.h>
+#endif
 #ifdef __APPLE__
 #include <sys/mount.h>
 #else
@@ -199,11 +207,25 @@ SHIM(kernel32_CloseHandle, 1) {
 #define CSN (1u << 17)
 static struct { uint32_t key; pthread_mutex_t *m; } cs_tab[CSN];
 static pthread_mutex_t cs_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local uint32_t tl_cs_key[16];
+static _Thread_local pthread_mutex_t *tl_cs_m[16];
+static _Thread_local uint32_t tl_tid_cache;
+static inline uint32_t fast_tid(void) {
+    uint32_t t = tl_tid_cache;
+    if (__builtin_expect(!t, 0)) { t = rt_thread()->tid; tl_tid_cache = t; }
+    return t;
+}
 static pthread_mutex_t *cs_get(uint32_t cs) {
+    uint32_t s = ((cs >> 4) ^ (cs >> 8)) & 15u;
+    if (__builtin_expect(tl_cs_key[s] == cs && tl_cs_m[s] != NULL, 1))
+        return tl_cs_m[s];
     uint32_t i = ((cs >> 2) * 2654435761u) & (CSN - 1);
     for (;;) {
         uint32_t k = __atomic_load_n(&cs_tab[i].key, __ATOMIC_ACQUIRE);
-        if (k == cs) return cs_tab[i].m;
+        if (k == cs) {
+            tl_cs_key[s] = cs; tl_cs_m[s] = cs_tab[i].m;
+            return cs_tab[i].m;
+        }
         if (k == 0) {
             pthread_mutex_lock(&cs_mu);
             if (__atomic_load_n(&cs_tab[i].key, __ATOMIC_ACQUIRE) == 0) {
@@ -213,6 +235,7 @@ static pthread_mutex_t *cs_get(uint32_t cs) {
                 cs_tab[i].m = m;
                 __atomic_store_n(&cs_tab[i].key, cs, __ATOMIC_RELEASE);
                 pthread_mutex_unlock(&cs_mu);
+                tl_cs_key[s] = cs; tl_cs_m[s] = m;
                 return m;
             }
             pthread_mutex_unlock(&cs_mu);
@@ -230,13 +253,13 @@ SHIM(kernel32_InitializeCriticalSection, 1) { cs_init_fields(ARG(0)); cs_get(ARG
 SHIM(kernel32_DeleteCriticalSection, 1) { return 0; }
 SHIM(kernel32_EnterCriticalSection, 1) {
     uint32_t cs = ARG(0); pthread_mutex_lock(cs_get(cs));
-    wr32(cs + 0x0C, rt_thread()->tid); wr32(cs + 0x08, rd32(cs + 0x08) + 1);
+    wr32(cs + 0x0C, fast_tid()); wr32(cs + 0x08, rd32(cs + 0x08) + 1);
     return 0;
 }
 SHIM(kernel32_TryEnterCriticalSection, 1) {
     uint32_t cs = ARG(0);
     if (pthread_mutex_trylock(cs_get(cs))) return 0;
-    wr32(cs + 0x0C, rt_thread()->tid); wr32(cs + 0x08, rd32(cs + 0x08) + 1);
+    wr32(cs + 0x0C, fast_tid()); wr32(cs + 0x08, rd32(cs + 0x08) + 1);
     return 1;
 }
 SHIM(kernel32_LeaveCriticalSection, 1) {
@@ -248,6 +271,294 @@ SHIM(kernel32_LeaveCriticalSection, 1) {
 }
 SHIM(kernel32_InitializeSListHead, 1) { wr64(ARG(0), 0); return 0; }
 
+// ---------------- thermal & CPU topology tuning ----------------
+// 0 = Cool (lowest heat, 2 worker cores, deeper idle backoff)
+// 1 = Balanced (default: 4 worker cores, smart idle backoff — matches Dimensity 8350 4xA715 & SD big cores)
+// 2 = Performance (6 worker cores, minimal idle backoff)
+static volatile int g_rt_thermal_mode = 1;
+void rt_set_thermal_mode(int mode) {
+    if (mode < 0) mode = 0;
+    if (mode > 2) mode = 2;
+    __atomic_store_n(&g_rt_thermal_mode, mode, __ATOMIC_RELEASE);
+}
+uint32_t rt_reported_cpus(void) {
+    int m = __atomic_load_n(&g_rt_thermal_mode, __ATOMIC_ACQUIRE);
+    if (m == 0) return 3u;
+    if (m == 2) return 5u;
+    return 4u;
+}
+
+static pthread_once_t g_cpu_topo_once = PTHREAD_ONCE_INIT;
+static uint64_t g_cpu_big_mask = 0;
+static uint64_t g_cpu_prime_mask = 0;
+static uint64_t g_cpu_mid_big_mask = 0;
+static uint64_t g_cpu_little_mask = 0;
+static int g_cpu_is_hybrid = 0;
+static int g_cpu_all_big_tiered = 0; // e.g. Dimensity 8400 (4x fast A725 + 4x 2.1GHz A725): no true little cores!
+static int g_cpu_has_prime_split = 0; // e.g. SD 8s Gen 3 (1xX4+4xA720+3xA520), 8 Gen 3 (1+5+2), 8s Gen 4 (1+7), 8 Elite (2+6)
+static int32_t g_job_worker_tids[16];
+static volatile int g_job_worker_tid_count = 0;
+
+#ifdef __ANDROID__
+static int is_arm_little_part(unsigned part) {
+    switch (part) {
+    case 0xd01: // Cortex-A32
+    case 0xd02: // Cortex-A34
+    case 0xd03: // Cortex-A53
+    case 0xd04: // Cortex-A35
+    case 0xd05: // Cortex-A55
+    case 0xd46: // Cortex-A510 (Dimensity 8350 / 8200 / 9000 / SD 8 Gen 2)
+    case 0xd80: // Cortex-A520 (SD 8s Gen 3 / 8 Gen 3)
+    case 0x801: // Kryo Silver
+    case 0x803: // Kryo 385 Silver
+    case 0x805: // Kryo 485/585 Silver
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int is_arm_prime_part(unsigned part) {
+    switch (part) {
+    case 0xd44: // Cortex-X1
+    case 0xd48: // Cortex-X2
+    case 0xd4e: // Cortex-X3
+    case 0xd82: // Cortex-X4 (SD 8s Gen 3 / SD 8 Gen 3 / SD 8s Gen 4)
+    case 0xd85: // Cortex-X925
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static long read_sysfs_long(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    long v = -1;
+    if (fscanf(f, "%ld", &v) != 1) v = -1;
+    fclose(f);
+    return v;
+}
+
+static void cpu_topo_init_impl(void) {
+    unsigned parts[64];
+    int seen[64];
+    memset(parts, 0, sizeof parts);
+    memset(seen, 0, sizeof seen);
+    int ncpus = 0;
+
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f) {
+        char line[256];
+        int cur = -1;
+        while (fgets(line, sizeof line, f)) {
+            int idx = -1;
+            unsigned p = 0;
+            if (sscanf(line, "processor : %d", &idx) == 1 || sscanf(line, "processor\t: %d", &idx) == 1) {
+                cur = (idx >= 0 && idx < 64) ? idx : -1;
+                if (cur >= 0) {
+                    seen[cur] = 1;
+                    if (cur + 1 > ncpus) ncpus = cur + 1;
+                }
+            } else if (cur >= 0 && (sscanf(line, "CPU part : %x", &p) == 1 || sscanf(line, "CPU part\t: %x", &p) == 1)) {
+                parts[cur] = p;
+            }
+        }
+        fclose(f);
+    }
+    if (ncpus <= 0) {
+        long sc = sysconf(_SC_NPROCESSORS_CONF);
+        if (sc > 0 && sc <= 64) {
+            ncpus = (int)sc;
+            for (int i = 0; i < ncpus; i++) seen[i] = 1;
+        }
+    }
+
+    uint64_t big_m = 0, lit_m = 0;
+    int big_c = 0, lit_c = 0;
+    unsigned first_part = 0;
+    int distinct_parts = 0, known_parts = 0;
+
+    for (int i = 0; i < ncpus; i++) {
+        if (!seen[i]) continue;
+        if (parts[i]) {
+            known_parts++;
+            if (!first_part) first_part = parts[i];
+            else if (parts[i] != first_part) distinct_parts = 1;
+        }
+        if (parts[i] && is_arm_little_part(parts[i])) {
+            lit_m |= (1ull << i);
+            lit_c++;
+        } else {
+            big_m |= (1ull << i);
+            big_c++;
+        }
+    }
+
+    // Fallback when /proc/cpuinfo has homogeneous CPU parts (e.g. Dimensity 8400 8xA725 with
+    // 4x 3.0-3.25GHz + 4x 2.1GHz, or restricted SELinux /proc/cpuinfo without CPU part).
+    // Preserves SD 8s Gen 4 (distinct parts 1xX4 + 7xA720, lit_c=0 -> hybrid=0, allbig=0).
+    int all_big_tiered = 0;
+    if (lit_c == 0 && (!known_parts || !distinct_parts) && ncpus >= 4) {
+        int all_known_big = (known_parts == ncpus);
+        long caps[64], max_cap = 0, min_cap = 0;
+        int got_caps = 0;
+        for (int i = 0; i < ncpus; i++) {
+            char path[128];
+            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+            caps[i] = read_sysfs_long(path);
+            if (caps[i] > 0) {
+                got_caps++;
+                if (caps[i] > max_cap) max_cap = caps[i];
+                if (!min_cap || caps[i] < min_cap) min_cap = caps[i];
+            }
+        }
+        if (got_caps == ncpus && max_cap > 0 && min_cap * 100 < max_cap * 60) {
+            big_m = lit_m = 0; big_c = lit_c = 0;
+            for (int i = 0; i < ncpus; i++) {
+                if (caps[i] * 100 < max_cap * 60) { lit_m |= (1ull << i); lit_c++; }
+                else { big_m |= (1ull << i); big_c++; }
+            }
+            if (all_known_big && big_c >= 2 && lit_c >= 2) all_big_tiered = 1;
+        } else {
+            long freqs[64], max_f = 0, min_f = 0;
+            int got_f = 0;
+            for (int i = 0; i < ncpus; i++) {
+                char path[128];
+                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+                freqs[i] = read_sysfs_long(path);
+                if (freqs[i] > 0) {
+                    got_f++;
+                    if (freqs[i] > max_f) max_f = freqs[i];
+                    if (!min_f || freqs[i] < min_f) min_f = freqs[i];
+                }
+            }
+            if (got_f == ncpus && max_f > 0 && min_f * 100 < max_f * 70) {
+                big_m = lit_m = 0; big_c = lit_c = 0;
+                for (int i = 0; i < ncpus; i++) {
+                    if (freqs[i] * 100 < max_f * 70) { lit_m |= (1ull << i); lit_c++; }
+                    else { big_m |= (1ull << i); big_c++; }
+                }
+                if (all_known_big && big_c >= 2 && lit_c >= 2) all_big_tiered = 1;
+            }
+        }
+    }
+
+    // Detect dedicated Prime vs Mid-Big cluster when there are >= 5 big cores (e.g.
+    // SD 8s Gen 3: 1xX4 + 4xA720 + 3xA520, SD 8 Gen 3: 1+5+2, SD 8s Gen 4: 1+7, SD 8 Elite: 2+6).
+    // Leaves 4-big-core SoCs (Dimensity 8350 4+4, Dimensity 8400 4+4) completely untouched.
+    uint64_t prime_m = 0, mid_m = 0;
+    int prime_c = 0, mid_c = 0;
+    if (!all_big_tiered && big_c >= 5) {
+        for (int i = 0; i < ncpus; i++) {
+            if (!(big_m & (1ull << i))) continue;
+            if (parts[i] && is_arm_prime_part(parts[i])) {
+                prime_m |= (1ull << i);
+                prime_c++;
+            } else {
+                mid_m |= (1ull << i);
+                mid_c++;
+            }
+        }
+        // Fallback by max frequency when CPU part doesn't list Cortex-X (e.g. Oryon or restricted cpuinfo)
+        if (prime_c == 0) {
+            long bfreq[64], max_bf = 0, next_bf = 0;
+            int got_bf = 0;
+            for (int i = 0; i < ncpus; i++) {
+                bfreq[i] = -1;
+                if (!(big_m & (1ull << i))) continue;
+                char path[128];
+                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+                bfreq[i] = read_sysfs_long(path);
+                if (bfreq[i] > 0) {
+                    got_bf++;
+                    if (bfreq[i] > max_bf) max_bf = bfreq[i];
+                }
+            }
+            if (got_bf == big_c && max_bf > 0) {
+                for (int i = 0; i < ncpus; i++) {
+                    if ((big_m & (1ull << i)) && bfreq[i] < max_bf && bfreq[i] > next_bf)
+                        next_bf = bfreq[i];
+                }
+                if (next_bf > 0 && max_bf * 100 >= next_bf * 104) {
+                    prime_m = mid_m = 0; prime_c = mid_c = 0;
+                    for (int i = 0; i < ncpus; i++) {
+                        if (!(big_m & (1ull << i))) continue;
+                        if (bfreq[i] == max_bf) { prime_m |= (1ull << i); prime_c++; }
+                        else { mid_m |= (1ull << i); mid_c++; }
+                    }
+                }
+            }
+        }
+    }
+    int has_prime_split = (prime_c >= 1 && prime_c <= 2 && mid_c >= 4) ? 1 : 0;
+
+    g_cpu_big_mask = big_m;
+    g_cpu_prime_mask = has_prime_split ? prime_m : 0;
+    g_cpu_mid_big_mask = has_prime_split ? mid_m : big_m;
+    g_cpu_little_mask = lit_m;
+    g_cpu_is_hybrid = (big_c >= 2 && lit_c >= 2) ? 1 : 0;
+    g_cpu_all_big_tiered = all_big_tiered;
+    g_cpu_has_prime_split = has_prime_split;
+    fprintf(stderr, "[cpu] ncpus=%d big=0x%llx(%d) prime=0x%llx(%d) mid=0x%llx(%d) little=0x%llx(%d) hybrid=%d allbig=%d psplit=%d\n",
+            ncpus, (unsigned long long)big_m, big_c,
+            (unsigned long long)g_cpu_prime_mask, has_prime_split ? prime_c : 0,
+            (unsigned long long)g_cpu_mid_big_mask, has_prime_split ? mid_c : 0,
+            (unsigned long long)lit_m, lit_c,
+            g_cpu_is_hybrid, g_cpu_all_big_tiered, g_cpu_has_prime_split);
+}
+
+static void apply_cpu_mask(uint64_t mask) {
+    if (!mask) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < 64; i++) {
+        if (mask & (1ull << i)) CPU_SET(i, &set);
+    }
+    sched_setaffinity(0, sizeof set, &set);
+}
+#endif
+
+void rt_cpu_init_topology(void) {
+#ifdef __ANDROID__
+    pthread_once(&g_cpu_topo_once, cpu_topo_init_impl);
+#endif
+}
+
+int rt_cpu_is_hybrid(void) {
+    rt_cpu_init_topology();
+    return g_cpu_is_hybrid;
+}
+
+void rt_cpu_pin_big(void) {
+#ifdef __ANDROID__
+    rt_cpu_init_topology();
+    // On Prime+Mid-Big flagship SoCs (SD 8 Gen 3 1xX4+5xA720+2xA520, SD 8s Gen 3, SD 8s Gen 4,
+    // SD 8 Elite), dxvk-cs, dxvk-submit, and all per-frame job workers are already pinned to the
+    // Mid-Big cluster. Pin the main game/D3D thread exclusively to the Prime core(s) so Android
+    // EAS cannot demote it onto a slower/crowded Mid-Big core when FPS-capped!
+    if (g_cpu_has_prime_split && g_cpu_prime_mask) apply_cpu_mask(g_cpu_prime_mask);
+    else if (g_cpu_is_hybrid) apply_cpu_mask(g_cpu_big_mask);
+#endif
+}
+
+void rt_cpu_pin_little(void) {
+#ifdef __ANDROID__
+    rt_cpu_init_topology();
+    if (g_cpu_is_hybrid) apply_cpu_mask(g_cpu_little_mask);
+#endif
+}
+
+int rt_get_job_worker_tids(int32_t *out, int max_out) {
+    if (!out || max_out <= 0) return 0;
+    int n = __atomic_load_n(&g_job_worker_tid_count, __ATOMIC_ACQUIRE);
+    if (n > 16) n = 16;
+    if (n > max_out) n = max_out;
+    for (int i = 0; i < n; i++)
+        out[i] = __atomic_load_n(&g_job_worker_tids[i], __ATOMIC_ACQUIRE);
+    return n;
+}
+
 // ---------------- threads ----------------
 RtThread *rt_thread_new(uint32_t stack_size);
 void rt_thread_attach(RtThread *t);
@@ -255,6 +566,48 @@ typedef struct { RtThread *t; uint32_t start, param, h; int suspended; pthread_m
 static void *thread_main(void *p) {
     ThreadStart *s = p;
     rt_thread_attach(s->t);
+#ifdef __ANDROID__
+    rt_cpu_init_topology();
+    int m = __atomic_load_n(&g_rt_thermal_mode, __ATOMIC_ACQUIRE);
+    if (s->start == 0xac69d0u) {
+        // Per-frame MT Framework job workers (skinning/animation/culling/physics).
+        // Record kernel TID for Android ADPF PerformanceHintSession.
+        int32_t ktid = (int32_t)syscall(SYS_gettid);
+        int idx = __atomic_fetch_add(&g_job_worker_tid_count, 1, __ATOMIC_ACQ_REL);
+        if (idx >= 0 && idx < 16)
+            __atomic_store_n(&g_job_worker_tids[idx], ktid, __ATOMIC_RELEASE);
+        if (g_cpu_has_prime_split) {
+            // Dedicated Prime vs Mid-Big split (e.g. SD 8s Gen 3 1xX4+4xA720+3xA520,
+            // SD 8 Gen 3 1+5+2, SD 8s Gen 4 1+7, SD 8 Elite 2+6):
+            // Leave the Cortex-X / Prime core(s) 100% exclusive to the single-threaded main
+            // game loop while keeping per-frame job workers on the >=4 fast Mid-Big cores!
+            apply_cpu_mask(g_cpu_mid_big_mask);
+            setpriority(PRIO_PROCESS, 0, m == 2 ? -1 : 0);
+        } else if (g_cpu_is_hybrid && !g_cpu_all_big_tiered) {
+            // True hybrid big.LITTLE SoC without Prime+4xMid split (e.g. Dimensity 8350 4xA715 + 4xA510):
+            // NEVER let nice(+4) push per-frame job workers onto tiny A510/A520 cores!
+            apply_cpu_mask(g_cpu_big_mask);
+            setpriority(PRIO_PROCESS, 0, m == 2 ? -1 : 0);
+        } else if (g_cpu_all_big_tiered) {
+            // All-big-core tiered SoC (e.g. Dimensity 8400 4x 3.0-3.25GHz A725 + 4x 2.1GHz A725):
+            // Main + dxvk-cs + dxvk-submit own the 4 fast A725 cores; let the 4 job workers spread
+            // across ALL 8 A725 cores instead of fighting 7 threads on 4 cores!
+            apply_cpu_mask(g_cpu_big_mask | g_cpu_little_mask);
+            setpriority(PRIO_PROCESS, 0, m == 0 ? 2 : 0);
+        } else {
+            // All-big-core uniform/prime SoC (e.g. Snapdragon 8s Gen 4 1xX4 + 7xA720)
+            setpriority(PRIO_PROCESS, 0, m == 0 ? 6 : (m == 1 ? 4 : 2));
+        }
+    } else if (s->start == 0xa9df00u || s->start == 0xa9d160u) {
+        // Background asset streaming / file I/O workers: offload to efficiency cores on hybrid SoCs
+        if (g_cpu_is_hybrid) {
+            apply_cpu_mask(g_cpu_little_mask);
+            setpriority(PRIO_PROCESS, 0, 6);
+        } else {
+            setpriority(PRIO_PROCESS, 0, m == 0 ? 6 : (m == 1 ? 4 : 2));
+        }
+    }
+#endif
     pthread_mutex_lock(&s->mu);
     while (s->suspended) pthread_cond_wait(&s->cv, &s->mu);
     pthread_mutex_unlock(&s->mu);
@@ -299,12 +652,41 @@ SHIM(kernel32_GetExitCodeThread, 2) {
 }
 SHIM(kernel32_SetThreadPriority, 2) { return 1; }
 SHIM(kernel32_SetThreadIdealProcessor, 2) { return 0; }
-SHIM(kernel32_GetCurrentThreadId, 0) { return rt_thread()->tid; }
+SHIM(kernel32_GetCurrentThreadId, 0) { return fast_tid(); }
 SHIM(kernel32_GetCurrentProcessId, 0) { return 0x10; }
 SHIM(kernel32_GetCurrentProcess, 0) { return 0xFFFFFFFFu; }
+static _Thread_local uint64_t tl_worker_sleep_end_ns;
+static _Thread_local uint32_t tl_worker_idle_streak;
+
 SHIM(kernel32_Sleep, 1) {
     uint32_t ms = ARG(0);
-    if (!ms) sched_yield(); else usleep(ms * 1000u);
+    if (!ms) { sched_yield(); return 0; }
+    // DMC4's background job/streaming workers (F_ac69e0) poll empty queues with Sleep(1).
+    // IMPORTANT: Never back off during active 30-120 FPS gameplay (where workers go idle for
+    // only 1-10ms between combat job waves) — sleeping 6-10ms stalls the main thread's job barrier
+    // and causes severe 20-50 FPS stutters! Only back off gently after 24+ consecutive idle polls
+    // (~24ms of true menu/pause inactivity), capped at 4ms (Cool) / 2ms (Balanced) / 1ms (Perf).
+    if (ms == 1u && c->fn == 0xac69e0u) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        if (tl_worker_sleep_end_ns && now >= tl_worker_sleep_end_ns && (now - tl_worker_sleep_end_ns) < 3000000ull) {
+            if (tl_worker_idle_streak < 64u) tl_worker_idle_streak++;
+        } else {
+            tl_worker_idle_streak = 0u;
+        }
+        int mode = __atomic_load_n(&g_rt_thermal_mode, __ATOMIC_RELAXED);
+        uint32_t eff_ms = 1u;
+        if (tl_worker_idle_streak >= 24u) {
+            uint32_t max_ms = (mode == 0) ? 4u : (mode == 1 ? 2u : 1u);
+            eff_ms = 1u + ((tl_worker_idle_streak - 24u) >> 3);
+            if (eff_ms > max_ms) eff_ms = max_ms;
+        }
+        usleep(eff_ms * 1000u);
+        tl_worker_sleep_end_ns = now + (uint64_t)eff_ms * 1000000ull;
+        return 0;
+    }
+    usleep(ms * 1000u);
     return 0;
 }
 
@@ -422,6 +804,15 @@ SHIM(kernel32_GetOverlappedResult, 4) {
 SHIM(kernel32_WriteFile, 5) {
     Handle *f = hget(ARG(0));
     uint32_t buf = ARG(1), n = ARG(2), outp = ARG(3), ov = ARG(4);
+    if (!f && (ARG(0) == 0xFFFFFFF5u || ARG(0) == 0xFFFFFFF4u)) {
+        // Silence noisy guest stdout/stderr debug resource dumps (7,700+ FUSE writes/session!)
+        // just like Windows GUI apps with no console attached, unless RT_VERBOSE=1.
+        if (!rt_verbose) {
+            if (outp) wr32(outp, n);
+            if (ov) ov_done(ov, 0, n);
+            return 1;
+        }
+    }
     int fd = f && f->type == H_FILE ? f->fd : (ARG(0) == 0xFFFFFFF5u || ARG(0) == 0xFFFFFFF4u ? 2 : -1);
     if (fd < 0) { LAST_ERROR = ERROR_INVALID_HANDLE; return 0; }
     ssize_t r = ov ? pwrite(fd, G2H(buf), n, ov_offset(ov)) : write(fd, G2H(buf), n);
@@ -642,16 +1033,34 @@ SHIM(kernel32_GlobalLock, 1) { return ARG(0); }
 SHIM(kernel32_GlobalUnlock, 1) { return 1; }
 
 // ---------------- time ----------------
+#if defined(__aarch64__)
+static uint64_t g_qpc_mul = 0; // fixed-point (10000000 << 32) / cntfrq_el0
+static inline __attribute__((always_inline)) uint64_t fast_qpc_10mhz(void) {
+    uint64_t mul = g_qpc_mul;
+    if (__builtin_expect(!mul, 0)) {
+        uint64_t freq = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        mul = freq ? (uint64_t)((((__uint128_t)10000000ull << 32) + (freq >> 1)) / freq) : (1ull << 32);
+        g_qpc_mul = mul;
+    }
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return (uint64_t)(((__uint128_t)v * mul) >> 32);
+}
+#endif
 SHIM(kernel32_QueryPerformanceFrequency, 1) { wr64(ARG(0), 10000000ull); return 1; }
 SHIM(kernel32_QueryPerformanceCounter, 1) {
-#ifdef __APPLE__
+#if defined(__aarch64__)
+    wr64(ARG(0), fast_qpc_10mhz());
+#elif defined(__APPLE__)
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     uint64_t ns = mach_absolute_time() * tb.numer / tb.denom;
+    wr64(ARG(0), ns / 100);
 #else
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-#endif
     wr64(ARG(0), ns / 100);
+#endif
     return 1;
 }
 SHIM(kernel32_GetSystemTimeAsFileTime, 1) {
@@ -700,11 +1109,12 @@ SHIM(kernel32_K32GetModuleFileNameExA, 4) {
 SHIM(kernel32_GetStartupInfoW, 1) { memset(G2H(ARG(0)), 0, 68); wr32(ARG(0), 68); return 0; }
 SHIM(kernel32_GetSystemInfo, 1) {
     uint32_t s = ARG(0); memset(G2H(s), 0, 36);
+    uint32_t ncpu = rt_reported_cpus();
     wr16(s, 0);                // PROCESSOR_ARCHITECTURE_INTEL
     wr32(s + 4, 0x1000);       // page size
     wr32(s + 8, 0x10000); wr32(s + 12, 0x7FFEFFFF);
-    wr32(s + 16, 0xFF);        // active processor mask
-    wr32(s + 20, 8);           // processors
+    wr32(s + 16, (1u << ncpu) - 1u);   // active processor mask
+    wr32(s + 20, ncpu);        // logical processors
     wr32(s + 24, 586);
     wr32(s + 28, 0x10000);     // allocation granularity
     wr16(s + 32, 6); wr16(s + 34, 0x2A07);

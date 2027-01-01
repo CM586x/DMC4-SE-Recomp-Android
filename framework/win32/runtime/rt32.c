@@ -148,10 +148,16 @@ int gvm_query(uint32_t addr, uint32_t *base, uint32_t *size, uint32_t *state, ui
 // ---------------- guest heap ----------------
 // Size classes of 16-byte steps up to 1 KiB, then powers of two up to 256 KiB, carved from 4 MiB arenas; larger
 // blocks are their own vm regions. Each block has an 8-byte header {size class or 0xFFFF, size}.
+// Lock-free per-thread cache for small classes (16..256 B) eliminates heap_mu contention across main + job workers.
 #define NCLASS 80
+#define TC_CLASSES 16
+#define TC_MAX     32
+#define TC_FLUSH   16
 static uint32_t heap_free[NCLASS];
 static uint32_t arena_cur, arena_end;
 static pthread_mutex_t heap_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local uint32_t tc_free[TC_CLASSES];
+static _Thread_local uint16_t tc_cnt[TC_CLASSES];
 static uint32_t class_size(int k) { return k < 64 ? 16u * (uint32_t)(k + 1) : 1024u << (k - 63); }
 static int size_class(uint32_t n) {
     if (n <= 1024) return n ? (int)((n + 15) / 16) - 1 : 0;
@@ -161,6 +167,15 @@ static int size_class(uint32_t n) {
 }
 uint32_t gmalloc(uint32_t n) {
     int k = size_class(n);
+    if (__builtin_expect(k >= 0 && k < TC_CLASSES, 1)) {
+        uint32_t p = tc_free[k];
+        if (__builtin_expect(p != 0, 1)) {
+            tc_free[k] = rds32(p);
+            tc_cnt[k]--;
+            wrs32(p - 8, (uint32_t)k); wrs32(p - 4, n);
+            return p;
+        }
+    }
     if (k < 0 || class_size(k) > 256 * 1024) {
         uint32_t a = gvm_alloc(0, n + 16, 1, 4);
         if (!a) return 0;
@@ -170,8 +185,18 @@ uint32_t gmalloc(uint32_t n) {
     uint32_t cs = class_size(k);
     pthread_mutex_lock(&heap_mu);
     uint32_t p = heap_free[k];
-    if (p) heap_free[k] = rds32(p);
-    else {
+    if (p) {
+        heap_free[k] = rds32(p);
+        if (k < TC_CLASSES) {
+            while (tc_cnt[k] < 8 && heap_free[k]) {
+                uint32_t q = heap_free[k];
+                heap_free[k] = rds32(q);
+                wrs32(q, tc_free[k]);
+                tc_free[k] = q;
+                tc_cnt[k]++;
+            }
+        }
+    } else {
         uint32_t need = cs + 16;
         if (arena_cur + need > arena_end) {
             uint32_t a = gvm_alloc(0, 4u << 20, 1, 4);
@@ -189,6 +214,28 @@ uint32_t gmsize(uint32_t p) { return p ? rds32(p - 4) : 0; }
 void gfree(uint32_t p) {
     if (!p) return;
     uint32_t k = rds32(p - 8);
+    if (__builtin_expect(k < TC_CLASSES, 1)) {
+        if (__builtin_expect(tc_cnt[k] < TC_MAX, 1)) {
+            wrs32(p, tc_free[k]);
+            tc_free[k] = p;
+            tc_cnt[k]++;
+            return;
+        }
+        uint32_t head = p, tail = p;
+        for (int i = 0; i < TC_FLUSH; i++) {
+            uint32_t q = tc_free[k];
+            if (!q) break;
+            tc_free[k] = rds32(q);
+            tc_cnt[k]--;
+            wrs32(tail, q);
+            tail = q;
+        }
+        pthread_mutex_lock(&heap_mu);
+        wrs32(tail, heap_free[k]);
+        heap_free[k] = head;
+        pthread_mutex_unlock(&heap_mu);
+        return;
+    }
     if (k == 0xFFFF) { gvm_free(p - 16); return; }
     if (k >= NCLASS) { rt_log("[heap] free of bad pointer 0x%x", p); return; }
     pthread_mutex_lock(&heap_mu);
@@ -275,11 +322,21 @@ static void guest_backtrace(CPU *c) {
 }
 
 void call_ind_slow(CPU *c, uint32_t t) {
-    if (t >= HOSTFN_BASE && t < HOSTFN_BASE + 16u * NHOSTFN && (hostfns[(t - HOSTFN_BASE) / 16] || hostfns_ctx[(t - HOSTFN_BASE) / 16])) {
-        uint32_t i = (t - HOSTFN_BASE) / 16;
-        if (hostfns[i]) hostfns[i](c); else hostfns_ctx[i](c, hostctx[i]);
-        c->esp += 4;   // the guest `ret` of a native function: pop the return address the caller pushed
-        return;
+    uint32_t hoff = t - HOSTFN_BASE;
+    if (__builtin_expect(hoff < 16u * NHOSTFN, 1)) {
+        uint32_t i = hoff >> 4;
+        void (*fctx)(CPU *, uintptr_t) = hostfns_ctx[i];
+        if (__builtin_expect(fctx != NULL, 1)) {
+            fctx(c, hostctx[i]);
+            c->esp += 4;
+            return;
+        }
+        gfn fn = hostfns[i];
+        if (__builtin_expect(fn != NULL, 1)) {
+            fn(c);
+            c->esp += 4;
+            return;
+        }
     }
     int lo = 0, hi = ngfuncs - 1;
     while (lo <= hi) {
@@ -336,13 +393,15 @@ void unimpl_import(CPU *c, const char *name) {
 }
 
 // ---------------- CPU helpers ----------------
+extern uint32_t rt_reported_cpus(void) __attribute__((weak));
 void cpu_cpuid(CPU *c) {
     uint32_t leaf = c->eax, a = 0, b = 0, cc = 0, d = 0;
+    uint32_t ncpu = rt_reported_cpus ? rt_reported_cpus() : 4u;
     switch (leaf) {
     case 0: a = 1; b = 0x756e6547; d = 0x49656e69; cc = 0x6c65746e; break;   // "GenuineIntel", max leaf 1
     case 1:
         a = 0x000206A7;                    // family 6 model 42 (a Sandy Bridge-class part, before AVX use)
-        b = (8u << 16) | (1u << 8);        // 8 logical processors, clflush 8*8
+        b = (ncpu << 16) | (1u << 8);      // logical processors, clflush 8*8
         cc = (1u << 0) | (1u << 9) | (1u << 13);   // SSE3, SSSE3, CMPXCHG16B
         d = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 19) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
         break;                             // FPU TSC CX8 CMOV CLFSH MMX FXSR SSE SSE2 (no SSE4/AVX: the translator doesn't do them)

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <ucontext.h>
@@ -19,6 +20,8 @@ void rt_init(const char *image_path);
 void rt_run(void);
 void rt_audio_hold_inc(void);
 void rt_audio_hold_dec(void);
+void rt_audio_set_volume(float vol);
+void rt_set_thermal_mode(int mode);
 void android_pad_set_btn(uint16_t mask, int down);
 void android_pad_set_axes(uint8_t lt, uint8_t rt, int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 void dmc4_set_android_window(ANativeWindow *win);
@@ -26,15 +29,22 @@ float dmc4_get_live_fps(void);
 int64_t dmc4_get_present_count(void);
 int dmc4_handle_dirty_page_fault(void *fault_addr);
 void dmc4_get_shader_progress(int *completed, int *total, int *compiled);
-void dmc4_set_graphics_options(int fpsCap, int maxAniso, int asyncShaders, int shadowMax);
+void dmc4_get_startup_shader_state(int out[4]);
+void dmc4_skip_startup_shaders(void);
+void dmc4_get_perf_snapshot(float out[12]);
+void dmc4_set_display_options(int fpsCap, int maxAniso, int mipBiasTenths, int asyncShaders);
+void dmc4_set_thermal_mode(int mode);
+void dmc4_get_gpu_info(char *out, size_t cap);
+void dmc4_save_shader_cache_now(void);
 void dmc4_clear_shader_cache(void);
+void dmc4_set_custom_vulkan_driver(const char *hookDir, const char *tmpDir, const char *driverDir, const char *driverLib, const char *driverLabel);
+void dmc4_get_vulkan_driver_status(char *out, size_t cap);
 extern int (*rt_segv_hook)(void *addr);
 extern char rt_cmdline[1024];
 
-static int g_opt_fps_cap = 0;
-static int g_opt_aniso = 0;
-static int g_opt_shadow_max = 0;
-static int g_opt_async_shaders = 1;
+static float g_pad_cam_sens = 1.0f;
+static int   g_pad_invert_y = 0;
+static float g_pad_deadzone = 0.08f;
 
 static pthread_mutex_t g_boot_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_started = 0;
@@ -121,6 +131,9 @@ static void *dmc4_boot_thread(void *arg) {
         return NULL;
     }
     LOGI("Booting DMC4 SE from %s (image %s)", rt_game_dir, g_orig_path);
+    rt_cpu_init_topology();
+    rt_cpu_pin_big();
+    setpriority(PRIO_PROCESS, 0, -4);
     rt_segv_hook = dmc4_handle_dirty_page_fault;
     rt_init(g_orig_path);
     rt_run();
@@ -189,35 +202,77 @@ JNIEXPORT jfloat JNICALL Java_com_dmc4recomp_android_MainActivity_nativeGetFps(J
     return (jfloat)dmc4_get_live_fps();
 }
 
-JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeSetCheats(
-    JNIEnv *env, jclass cls, jboolean a, jboolean b, jboolean c, jboolean d, jboolean e) {
-    (void)env; (void)cls; (void)a; (void)b; (void)c; (void)d; (void)e;
+JNIEXPORT jfloatArray JNICALL Java_com_dmc4recomp_android_MainActivity_nativeGetPerfSnapshot(JNIEnv *env, jclass cls) {
+    (void)cls;
+    float snap[12] = { 0 };
+    dmc4_get_perf_snapshot(snap);
+    jfloatArray arr = (*env)->NewFloatArray(env, 12);
+    if (arr) (*env)->SetFloatArrayRegion(env, arr, 0, 12, snap);
+    return arr;
 }
-JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeTriggerCheatAction(JNIEnv *env, jclass cls, jint act) {
-    (void)env; (void)cls; (void)act;
-}
-JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeSetGraphicsOptions(
-    JNIEnv *env, jclass cls, jint resCapH, jint shadowMax, jint fpsCap, jint screenMode, jboolean nearestUpscale, jint maxAniso,
-    jboolean g, jboolean h, jboolean i, jboolean j, jboolean k, jboolean l) {
-    (void)env; (void)cls; (void)resCapH; (void)screenMode; (void)nearestUpscale;
-    (void)g; (void)h; (void)i; (void)j; (void)k; (void)l;
-    g_opt_shadow_max = (int)shadowMax;
-    g_opt_fps_cap    = (int)fpsCap;
-    g_opt_aniso      = (int)maxAniso;
-    dmc4_set_graphics_options(g_opt_fps_cap, g_opt_aniso, g_opt_async_shaders, g_opt_shadow_max);
-}
-JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeSetShaderOptions(
-    JNIEnv *env, jclass cls, jboolean asyncShaders) {
+
+JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeSetDisplayOptions(
+    JNIEnv *env, jclass cls, jint fpsCap, jint maxAniso, jint mipBiasTenths, jboolean asyncShaders) {
     (void)env; (void)cls;
-    g_opt_async_shaders = asyncShaders ? 1 : 0;
-    dmc4_set_graphics_options(g_opt_fps_cap, g_opt_aniso, g_opt_async_shaders, g_opt_shadow_max);
+    dmc4_set_display_options((int)fpsCap, (int)maxAniso, (int)mipBiasTenths, asyncShaders ? 1 : 0);
 }
-JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeClearShaderCache(
+
+JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeSetAudioVolume(
+    JNIEnv *env, jclass cls, jfloat gain) {
+    (void)env; (void)cls;
+    rt_audio_set_volume((float)gain);
+}
+
+JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeSetThermalMode(
+    JNIEnv *env, jclass cls, jint mode) {
+    (void)env; (void)cls;
+    rt_set_thermal_mode((int)mode);
+    dmc4_set_thermal_mode((int)mode);
+}
+
+JNIEXPORT jstring JNICALL Java_com_dmc4recomp_android_MainActivity_nativeGetGpuInfo(
     JNIEnv *env, jclass cls) {
+    (void)cls;
+    char buf[256] = { 0 };
+    dmc4_get_gpu_info(buf, sizeof buf);
+    return (*env)->NewStringUTF(env, buf[0] ? buf : "Initializing Vulkan GPU...");
+}
+
+JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeSetCustomVulkanDriver(
+    JNIEnv *env, jclass cls, jstring jHookDir, jstring jTmpDir, jstring jDrvDir, jstring jDrvLib, jstring jDrvLabel) {
+    (void)cls;
+    const char *sHook  = jHookDir  ? (*env)->GetStringUTFChars(env, jHookDir, NULL)  : NULL;
+    const char *sTmp   = jTmpDir   ? (*env)->GetStringUTFChars(env, jTmpDir, NULL)   : NULL;
+    const char *sDir   = jDrvDir   ? (*env)->GetStringUTFChars(env, jDrvDir, NULL)   : NULL;
+    const char *sLib   = jDrvLib   ? (*env)->GetStringUTFChars(env, jDrvLib, NULL)   : NULL;
+    const char *sLabel = jDrvLabel ? (*env)->GetStringUTFChars(env, jDrvLabel, NULL) : NULL;
+    dmc4_set_custom_vulkan_driver(sHook, sTmp, sDir, sLib, sLabel);
+    if (sHook)  (*env)->ReleaseStringUTFChars(env, jHookDir, sHook);
+    if (sTmp)   (*env)->ReleaseStringUTFChars(env, jTmpDir, sTmp);
+    if (sDir)   (*env)->ReleaseStringUTFChars(env, jDrvDir, sDir);
+    if (sLib)   (*env)->ReleaseStringUTFChars(env, jDrvLib, sLib);
+    if (sLabel) (*env)->ReleaseStringUTFChars(env, jDrvLabel, sLabel);
+}
+
+JNIEXPORT jstring JNICALL Java_com_dmc4recomp_android_MainActivity_nativeGetVulkanDriverStatus(
+    JNIEnv *env, jclass cls) {
+    (void)cls;
+    char buf[256] = { 0 };
+    dmc4_get_vulkan_driver_status(buf, sizeof buf);
+    return (*env)->NewStringUTF(env, buf[0] ? buf : "System Driver");
+}
+
+JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeSaveShaderCache(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    dmc4_save_shader_cache_now();
+}
+
+JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeClearShaderCache(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
     dmc4_clear_shader_cache();
 }
-JNIEXPORT jintArray JNICALL Java_com_dmc4recomp_android_MainActivity_nativeGetPrewarmProgress(JNIEnv *env, jclass cls) {
+
+JNIEXPORT jintArray JNICALL Java_com_dmc4recomp_android_MainActivity_nativeGetShaderProgress(JNIEnv *env, jclass cls) {
     (void)cls;
     int done = 0, total = 0, compiled = 0;
     dmc4_get_shader_progress(&done, &total, &compiled);
@@ -226,13 +281,34 @@ JNIEXPORT jintArray JNICALL Java_com_dmc4recomp_android_MainActivity_nativeGetPr
     if (arr) (*env)->SetIntArrayRegion(env, arr, 0, 3, vals);
     return arr;
 }
-JNIEXPORT jintArray JNICALL Java_com_dmc4recomp_android_MainActivity_nativeGetPrepProgress(JNIEnv *env, jclass cls) {
+
+JNIEXPORT jintArray JNICALL Java_com_dmc4recomp_android_MainActivity_nativeGetStartupShaderState(JNIEnv *env, jclass cls) {
     (void)cls;
-    jint vals[3] = { 0, 0, 0 };
-    jintArray arr = (*env)->NewIntArray(env, 3);
-    if (arr) (*env)->SetIntArrayRegion(env, arr, 0, 3, vals);
+    int st[4] = { 0, 0, 0, 0 };
+    dmc4_get_startup_shader_state(st);
+    jint vals[4] = { st[0], st[1], st[2], st[3] };
+    jintArray arr = (*env)->NewIntArray(env, 4);
+    if (arr) (*env)->SetIntArrayRegion(env, arr, 0, 4, vals);
     return arr;
 }
+
+JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeSkipStartupShaders(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    dmc4_skip_startup_shaders();
+}
+
+JNIEXPORT void JNICALL Java_com_dmc4recomp_android_MainActivity_nativeSetGamepadTuning(
+    JNIEnv *env, jclass cls, jfloat camSens, jboolean invertCamY, jfloat deadzone) {
+    (void)env; (void)cls;
+    if (camSens < 0.25f) camSens = 0.25f;
+    if (camSens > 3.00f) camSens = 3.00f;
+    if (deadzone < 0.0f) deadzone = 0.0f;
+    if (deadzone > 0.35f) deadzone = 0.35f;
+    g_pad_cam_sens = (float)camSens;
+    g_pad_invert_y = invertCamY ? 1 : 0;
+    g_pad_deadzone = (float)deadzone;
+}
+
 JNIEXPORT jstring JNICALL Java_com_dmc4recomp_android_MainActivity_nativeGetPrepError(JNIEnv *env, jclass cls) {
     (void)cls;
     return (*env)->NewStringUTF(env, g_prep_error);
@@ -242,6 +318,12 @@ JNIEXPORT jboolean JNICALL Java_com_dmc4recomp_android_MainActivity_nativePollPh
     return __atomic_exchange_n(&g_phys_gamepad_seen, 0, __ATOMIC_ACQ_REL) ? JNI_TRUE : JNI_FALSE;
 }
 
+static float apply_dz(float v, float dz) {
+    float a = v < 0.0f ? -v : v;
+    if (a <= dz) return 0.0f;
+    float s = (a - dz) / (1.0f - dz);
+    return v < 0.0f ? -s : s;
+}
 static int16_t f2s16(float v) { return (int16_t)((v > 1.0f ? 1.0f : (v < -1.0f ? -1.0f : v)) * 32767.0f); }
 
 static int32_t on_input_event(struct android_app *app, AInputEvent *ev) {
@@ -275,10 +357,13 @@ static int32_t on_input_event(struct android_app *app, AInputEvent *ev) {
     }
     if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_JOYSTICK)) {
         __atomic_store_n(&g_phys_gamepad_seen, 1, __ATOMIC_RELEASE);
-        float lx = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_X, 0);
-        float ly = -AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_Y, 0);
-        float rx = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_Z, 0);
-        float ry = -AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_RZ, 0);
+        float dz = g_pad_deadzone;
+        float sens = g_pad_cam_sens;
+        float lx = apply_dz(AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_X, 0), dz);
+        float ly = apply_dz(-AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_Y, 0), dz);
+        float rx = apply_dz(AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_Z, 0), dz) * sens;
+        float ry = apply_dz(-AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_RZ, 0), dz) * sens;
+        if (g_pad_invert_y) ry = -ry;
         float lt = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_LTRIGGER, 0);
         if (lt == 0.0f) lt = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_BRAKE, 0);
         float rt = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_RTRIGGER, 0);
@@ -322,7 +407,8 @@ void android_main(struct android_app *app) {
     for (;;) {
         int events;
         struct android_poll_source *source;
-        while (ALooper_pollOnce(16, NULL, &events, (void **)&source) >= 0) {
+        // Block indefinitely until an Android lifecycle or input event arrives (zero idle wakeups!)
+        while (ALooper_pollOnce(-1, NULL, &events, (void **)&source) >= 0) {
             if (source) source->process(app, source);
             if (app->destroyRequested) return;
         }

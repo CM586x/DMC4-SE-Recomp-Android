@@ -66,8 +66,14 @@ static Voice *master;
 static uint32_t engine_cbs[16]; static int nengine_cbs;
 static int engine_running = 1, audio_started;
 volatile int rt_audio_hold = 0;
+static volatile int rt_audio_gain_milli = 1000;
 void rt_audio_hold_inc(void) { __atomic_add_fetch(&rt_audio_hold, 1, __ATOMIC_ACQ_REL); }
 void rt_audio_hold_dec(void) { __atomic_sub_fetch(&rt_audio_hold, 1, __ATOMIC_ACQ_REL); }
+void rt_audio_set_volume(float vol) {
+    if (vol < 0.0f) vol = 0.0f;
+    if (vol > 1.5f) vol = 1.5f;
+    __atomic_store_n(&rt_audio_gain_milli, (int)(vol * 1000.0f + 0.5f), __ATOMIC_RELEASE);
+}
 
 // ---------------- format and buffers ----------------
 static double sample_at(const Voice *v, const Buf *b, uint64_t frame, uint32_t ch) {
@@ -215,6 +221,11 @@ static int out_open(void) {
     aaudio_result_t r = AAudioStreamBuilder_openStream(b, &aa_stream);
     AAudioStreamBuilder_delete(b);
     if (r != AAUDIO_OK) return 0;
+    rt_log("[xaudio2] AAudio opened: %d Hz ch=%d burst=%d perf=%d",
+           AAudioStream_getSampleRate(aa_stream),
+           AAudioStream_getChannelCount(aa_stream),
+           AAudioStream_getFramesPerBurst(aa_stream),
+           AAudioStream_getPerformanceMode(aa_stream));
     return AAudioStream_requestStart(aa_stream) == AAUDIO_OK;
 }
 #endif
@@ -283,8 +294,8 @@ static void *audio_main(void *arg) {
     static float tmp[PASS * MAXCH];
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), passes = 0;
     for (;;) {
-        // pace: keep ~3 passes queued for the device (or real time when there is no device)
-        if (have_out) { while (ring_w - ring_r > 6 * PASS) usleep(2000); }
+        // pace: keep ~6 passes (60 ms) queued for the low-latency AAudio device
+        if (have_out) { while (ring_w - ring_r > 6 * PASS) usleep(4000); }
         else { uint64_t due = t0 + passes * 10000000ull, now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (due > now) usleep((useconds_t)((due - now) / 1000)); }
         passes++;
         if (!engine_running || __atomic_load_n(&rt_audio_hold, __ATOMIC_ACQUIRE) > 0) { if (have_out) { for (int i = 0; i < PASS; i++, ring_w++) ring[(ring_w % RING) * 2] = ring[(ring_w % RING) * 2 + 1] = 0; } continue; }
@@ -316,9 +327,11 @@ static void *audio_main(void *arg) {
         // master -> device
         if (master && have_out) {
             uint32_t mc = master->channels;
+            float ug = (float)__atomic_load_n(&rt_audio_gain_milli, __ATOMIC_ACQUIRE) * 0.001f;
+            float mv = master->volume * ug;
             for (int i = 0; i < PASS; i++, ring_w++) {
-                float l = master->bus[i * (int)mc] * master->volume, r = mc > 1 ? master->bus[i * (int)mc + 1] * master->volume : l;
-                if (mc > 2) { float cn = mc > 2 ? master->bus[i * (int)mc + 2] : 0; l += 0.707f * cn; r += 0.707f * cn; }
+                float l = master->bus[i * (int)mc] * mv, r = mc > 1 ? master->bus[i * (int)mc + 1] * mv : l;
+                if (mc > 2) { float cn = master->bus[i * (int)mc + 2] * ug; l += 0.707f * cn; r += 0.707f * cn; }
                 ring[(ring_w % RING) * 2] = l > 1 ? 1 : l < -1 ? -1 : l;
                 ring[(ring_w % RING) * 2 + 1] = r > 1 ? 1 : r < -1 ? -1 : r;
             }

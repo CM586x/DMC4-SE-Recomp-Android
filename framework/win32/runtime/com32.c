@@ -1,11 +1,12 @@
 #include "com32.h"
 #include <time.h>
 
-#define COM_MAGIC 0xC0C0A32Bu
 #define NOBJ (1 << 20)
-static ComObj **objs;
-static uint32_t nobj = 1, free_head;
+ComObj **com_objs;
+uint32_t com_nobj = 1;
+static uint32_t free_head;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static int com_sites_on = 0, com_trace_on = 0, com_env_init = 0;
 
 typedef struct { const ComClass *cls; int idx; } Slot;
 
@@ -43,11 +44,9 @@ void com_callsites_dump(void) { if (cs_tab) cs_dump(); }
 static void trampoline(CPU *c, uintptr_t ctx) {
     const Slot *s = (const Slot *)ctx;
     const ComMethod *m = &s->cls->methods[s->idx];
-    ComObj *self = com_host(ARG(0));
+    ComObj *self = com_host_fast(ARG(0));
     uint32_t r;
-    static int sites = -1;
-    if (__builtin_expect(sites < 0, 0)) sites = getenv("RT_COM_CALLSITES") != NULL;
-    if (__builtin_expect(sites != 0, 0)) cs_count(s, rd32(c->esp));
+    if (__builtin_expect(com_sites_on != 0, 0)) cs_count(s, rds32(c->esp));
     if (__builtin_expect(!self, 0)) { rt_log("[com] %s::%s on a foreign object 0x%x", s->cls->name, m->name, ARG(0)); r = 0x80004003u; }
     else if (__builtin_expect(m->fn != NULL, 1)) r = m->fn(c, self, m);
     else {
@@ -57,9 +56,7 @@ static void trampoline(CPU *c, uintptr_t ctx) {
         if (!known && nseen < 1024) { seen[nseen++] = m->name; rt_log("[com] unimplemented %s::%s -> 0x%x", s->cls->name, m->name, m->dflt); }
         r = m->dflt;
     }
-    static int trace = -1;
-    if (__builtin_expect(trace < 0, 0)) trace = getenv("RT_TRACE_COM") != NULL;
-    if (__builtin_expect(trace != 0, 0) && (!m->fn || m->fn != (ComFn)0)) {
+    if (__builtin_expect(com_trace_on != 0, 0) && (!m->fn || m->fn != (ComFn)0)) {
         char args[96] = ""; size_t n = 0;
         for (int i = 1; i < m->nargs && n < sizeof args - 12; i++) n += (size_t)snprintf(args + n, sizeof args - n, "%s%x", i > 1 ? "," : "", ARG(i));
         rt_log("[com] %s::%s(%s) -> 0x%x", s->cls->name, m->name, args, r);
@@ -69,6 +66,11 @@ static void trampoline(CPU *c, uintptr_t ctx) {
 }
 
 static uint32_t build_vtable(const ComClass *cls) {
+    if (!com_env_init) {
+        com_sites_on = getenv("RT_COM_CALLSITES") != NULL;
+        com_trace_on = getenv("RT_TRACE_COM") != NULL;
+        com_env_init = 1;
+    }
     uint32_t vt = gcalloc((uint32_t)cls->nmethods, 4);
     Slot *slots = calloc((size_t)cls->nmethods, sizeof *slots);
     for (int i = 0; i < cls->nmethods; i++) {
@@ -81,12 +83,12 @@ static uint32_t build_vtable(const ComClass *cls) {
 
 uint32_t com_wrap(ComObj *o, const ComClass *cls) {
     pthread_mutex_lock(&mu);
-    if (!objs) objs = calloc(NOBJ, sizeof *objs);
+    if (!com_objs) com_objs = calloc(NOBJ, sizeof *com_objs);
     if (!cls->vtable) ((ComClass *)cls)->vtable = build_vtable(cls);
     uint32_t idx;
-    if (free_head) { idx = free_head; free_head = (uint32_t)(uintptr_t)objs[idx]; }
-    else { if (nobj >= NOBJ) rt_fatal("too many COM objects"); idx = nobj++; }
-    objs[idx] = o;
+    if (free_head) { idx = free_head; free_head = (uint32_t)(uintptr_t)com_objs[idx]; }
+    else { if (com_nobj >= NOBJ) rt_fatal("too many COM objects"); idx = com_nobj++; }
+    com_objs[idx] = o;
     pthread_mutex_unlock(&mu);
     o->cls = cls; o->refs = 1;
     o->guest = gcalloc(1, 16);
@@ -95,9 +97,7 @@ uint32_t com_wrap(ComObj *o, const ComClass *cls) {
 }
 
 ComObj *com_host(uint32_t g) {
-    if (!g || rd32(g + 4) != COM_MAGIC) return NULL;
-    uint32_t idx = rd32(g + 8);
-    return idx && idx < nobj ? objs[idx] : NULL;
+    return com_host_fast(g);
 }
 
 uint32_t com_addref(ComObj *o) { return (uint32_t)__atomic_add_fetch(&o->refs, 1, __ATOMIC_SEQ_CST); }
@@ -107,7 +107,7 @@ uint32_t com_release(ComObj *o) {
         uint32_t g = o->guest, idx = rd32(g + 8);
         if (o->cls->destroy) o->cls->destroy(o);
         pthread_mutex_lock(&mu);
-        objs[idx] = (ComObj *)(uintptr_t)free_head; free_head = idx;
+        com_objs[idx] = (ComObj *)(uintptr_t)free_head; free_head = idx;
         pthread_mutex_unlock(&mu);
         wr32(g + 4, 0);
         gfree(g);
@@ -117,7 +117,7 @@ uint32_t com_release(ComObj *o) {
 void com_unwrap_free(ComObj *o) {
     uint32_t g = o->guest, idx = rd32(g + 8);
     pthread_mutex_lock(&mu);
-    objs[idx] = (ComObj *)(uintptr_t)free_head; free_head = idx;
+    com_objs[idx] = (ComObj *)(uintptr_t)free_head; free_head = idx;
     pthread_mutex_unlock(&mu);
     wr32(g + 4, 0);
     gfree(g);

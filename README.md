@@ -13,30 +13,42 @@ Instead of emulating x86 at runtime, all 36,404 functions in the 32-bit Windows 
 - **Native ARM64 Static Recompilation:** 36,404 lifted x86 functions compiled with `-O3 -fno-math-errno -ffp-contract=fast`, plus native ARM64 CRT hooks (`native.txt`) for `memset`, `memcpy`, `memmove`, `strstr`, `wcsstr`, `strrchr`, `sinf`, `cosf`, `sin`, `cos`, `pow`, and `atan2`.
 - **Direct3D 10 → Vulkan Bridge (`src/android/d3d10_bridge.cpp`):**
   - Full 32→64-bit D3D10/DXGI COM bridge targeting **DXVK 3.1.1** over Host WSI (`VK_KHR_android_surface`).
-  - **Mobile TBDR tuning:** `dxvk.tilerMode = True`, `d3d11.cachedDynamicResources = a` (exploiting Adreno unified cached RAM), `relaxedBarriers`, `relaxedGraphicsBarriers`, descriptor update templates, and `VK_SUBOPTIMAL_KHR` handling for Android landscape pre-transforms.
+  - **Mobile TBDR & driver tuning:** `dxvk.tilerMode = True`, `d3d11.cachedDynamicResources = a`, single universal queue (`q=0/0`), descriptor update templates on Turnip, disabled GPL on Android (so async + startup pre-compile run properly), and `VK_SUBOPTIMAL_KHR` handling.
+  - **Hardware-accelerated BC1–BC5 transcoding (`src/android/bc_transcode.h`):** ASTC 4×4 / EAC / software fallback so Mali GPUs (Dimensity 8350 / 8400) run smoothly without hardware BCn support.
+  - **Aspect-preserving swapchain scaling:** Scales oversized panels (e.g. `3000×2120` tablets / `2400×1080` phones) to match backbuffer height/width 1:1 with zero distortion and far lower fillrate/VRAM.
   - **Zero-stall staging mirror:** Eliminates MT Framework's per-frame `CopyResource` + `Map(READ_WRITE)` GPU/CS pipeline stall on dynamic vertex/index buffers.
   - **64 KiB `mprotect` + `SIGSEGV` dirty-chunk tracking:** Avoids copying untouched bytes across large `WRITE_DISCARD` ring buffers (10 MB / 2 MB / 1 MB / 682 KB).
-  - **Redundant state-binding filter:** Skips duplicate single-object D3D10 state calls (`VS`/`PS`/`GS`, `InputLayout`, `Blend`/`DepthStencil`/`Rasterizer`, `IndexBuffer`, `Topology`).
+  - **Redundant state-binding filter:** Skips duplicate D3D10 state calls and trims `IASetVertexBuffers` / array binds to changed slot ranges.
+- **Custom Vulkan Driver Loader (`src/android/vulkan_driver_loader.cpp`):**
+  - Lazily loads **Mesa Turnip / AdrenoTools `.zip`** drivers via [`bylaws/libadrenotools`](https://github.com/bylaws/libadrenotools) (only when a custom driver is selected; zero hooking overhead on System Driver).
+  - In-app `.zip` importer on **both** the Setup screen and **Menu → System → Custom Vulkan Driver**, with safe automatic fallback to the System Driver and KGSL turbo support in **Max Perf** mode.
 - **Persistent Vulkan Pipeline Cache & Async Shader Compiler (`patches/dxvk-android.patch`):**
-  - On-disk `VkPipelineCache` (`dxvk/vk_pipeline_cache.bin`) for mobile GPUs without `VK_EXT_graphics_pipeline_library`.
-  - Background async pipeline compilation (4 worker threads) to prevent combat stutters.
+  - On-disk `VkPipelineCache` (`dxvk/vk_pipeline_cache.bin`) + startup pre-compilation screen before gameplay starts.
+  - Background async pipeline compilation to prevent combat stutters, with throttled low-priority efficiency-core auto-save (`>=25` new pipelines, `15s` cooldown).
   - Live non-blocking top-center *"Compiling Shaders..."* HUD pill + Settings toggle and cache reset button.
 - **Full-featured Android UI (`android_pkg/src/com/dmc4recomp/android/MainActivity.java`):**
+  - 4-tab unified overlay menu (**Performance**, **Visuals & Audio**, **Controls**, **System**) with live telemetry HUD (`Off / FPS / Compact / Full`).
   - Unlocks in-game PC display resolutions up to **1920×1080** (`GetSystemMetrics`, `IDXGIOutput::GetDesc`, `GetDisplayModeList`).
-  - Live **FPS Counter**, **FPS Limiter** (`30 / 60 / 120 / Max`), **Anisotropic Filtering**, and **Async Shader Compilation** controls.
+  - **FPS Limiter** (`30 / 40 / 45 / 50 / 60 / 120 / Max`), **Thermal & Power Profiles** (`Cool / Balanced / Max Perf`) with **Android ADPF** pacing & flagship prime-core isolation, **Anisotropic Filtering**, **Mip LOD Bias**, **Audio Volume**, and **Async Shader Compilation** toggles.
   - **Two separate touch control styles** (each with its own saved drag-and-drop layout):
     - **Classic (Xbox):** Standard `A/B/X/Y` + `LB/RB/LT/RT` layout.
     - **Modern (Action Icons):** Dark-glass glowing circular action buttons with vector icons (`ATK` Sword, `STYLE` Devil Bringer, `JUMP`, `GUN`, `LOCK`, `REV`, `DT`, `SWAP`, `CAM`, `TAUNT`, `PAUSE`) arranged in a right-thumb combat arc.
-  - Physical XInput gamepad support with auto-hide touch overlay and `Hold Lock` / `Toggle Lock` / `Slide Lock->Atk` target helpers.
+  - Right screen-drag camera mode (hides right analog stick) with dedicated **Right Screen-Drag Speed** slider (`50–500%`), expanded **Camera Sensitivity** (`50–300%`), physical XInput gamepad support with auto-hide touch overlay, and `Hold Lock` / `Toggle Lock` / `Slide Lock->Atk` target helpers.
   - Offline Steam API shim (`framework/win32/runtime/steam32.c`), WMV3/WMAPRO cutscene decoding via FFmpeg, and XAudio2 via AAudio.
 
 ---
 
-## Performance
+## Tested Devices & Performance
 
-Tested on **Snapdragon 8s Gen 4 (Adreno 825)**:
-- Menus / Loading: **120+ FPS**
-- Cutscenes & Mission 1 Combat (Nero vs Dante): **60–90 FPS** (up from 30–38 FPS before the staging stall fix, dirty-chunk tracker, native CRT math hooks, `-O3`, and async Vulkan pipeline cache).
+| Device SoC / GPU | Performance | Notes |
+| --- | --- | --- |
+| **Snapdragon 8 Elite** (Adreno 830) | **120 FPS** | Confirmed on latest build |
+| **Snapdragon 8s Gen 4** (Adreno 825) | **120 FPS stable** | 720p High |
+| **Dimensity 8400** (Mali) | **90+ FPS** | ASTC/EAC BC transcoding |
+| **Dimensity 8350** (Mali-G615 MC6) | **90+ FPS** | ASTC/EAC BC transcoding |
+| **Snapdragon 8s Gen 3** (Adreno 735) | **80+ FPS** | Tested with Mesa Turnip v27.0.0-R4 |
+
+*(Testing on other SoCs? Open an issue with your chipset, driver, FPS, and `<game_folder>/dmc4.log`!)*
 
 ---
 
@@ -44,7 +56,9 @@ Tested on **Snapdragon 8s Gen 4 (Adreno 825)**:
 
 | Path | Description |
 | --- | --- |
-| `src/android/d3d10_bridge.cpp` | 32→64-bit D3D10/DXGI COM bridge, dirty-chunk tracker, state cache, shader stats & live perf profiler |
+| `src/android/d3d10_bridge.cpp` | 32→64-bit D3D10/DXGI COM bridge, dirty-chunk tracker, state cache, ADPF, swapchain scaling & perf profiler |
+| `src/android/bc_transcode.h` | BC1–BC5 to ASTC 4×4 / EAC / software transcoder for Mali & non-BC GPUs |
+| `src/android/vulkan_driver_loader.cpp` | Lazy `libadrenotools` custom Vulkan driver (`.zip` / Turnip) loader & verifier |
 | `src/android/dmc4_entry.c` | Android `NativeActivity` entry point, crash/dirty-page signal handler, JNI bridge, gamepad input |
 | `src/android/android_platform.c` | Android platform shim (display modes up to 1080p, merged touch + physical XInput pad) |
 | `android_pkg/` | Android manifest, resources, and `MainActivity.java` (UI, shader HUD, Classic & Modern Action touch controls) |
@@ -82,4 +96,5 @@ bash scripts/build_dmc4_apk.sh
 ## Credits
 - [NightSightProductions/RE1-Remake-Recomp](https://github.com/NightSightProductions/RE1-Remake-Recomp) & `Recomp-Framework` for the static recompilation toolchain and Win32 runtime base.
 - [DXVK](https://github.com/doitsujin/dxvk) for Direct3D 10/11-to-Vulkan translation.
+- [libadrenotools](https://github.com/bylaws/libadrenotools) for custom Vulkan driver loading on Snapdragon/Adreno devices.
 - [FFmpeg](https://ffmpeg.org/) for WMV3/WMAPRO cutscene decoding.

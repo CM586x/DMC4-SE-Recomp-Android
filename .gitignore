@@ -9,6 +9,7 @@ gen_tmp/
 
 # Build output, keystores, logs, and local venv
 build/
+local_res/
 build-macos-dist/
 .venv
 external/

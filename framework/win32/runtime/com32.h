@@ -31,9 +31,17 @@ struct ComObj {
 #define MF(i) ARGF(i)
 
 // allocate the guest side for a host object (whose struct starts with ComObj) and return the guest pointer
+#define COM_MAGIC 0xC0C0A32Bu
+extern ComObj **com_objs;
+extern uint32_t com_nobj;
 uint32_t com_wrap(ComObj *o, const ComClass *cls);
 ComObj *com_host(uint32_t guest);          // NULL if not one of ours
-#define COM_AS(T, g) ((T *)com_host(g))
+static inline __attribute__((always_inline)) ComObj *com_host_fast(uint32_t g) {
+    if (!g || rds32(g + 4) != COM_MAGIC) return NULL;
+    uint32_t idx = rds32(g + 8);
+    return (idx && idx < com_nobj) ? com_objs[idx] : NULL;
+}
+#define COM_AS(T, g) ((T *)com_host_fast(g))
 uint32_t com_addref(ComObj *o);
 uint32_t com_release(ComObj *o);
 // shared IUnknown methods

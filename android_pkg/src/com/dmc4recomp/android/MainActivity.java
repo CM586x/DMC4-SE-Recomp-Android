@@ -3,6 +3,7 @@ package com.dmc4recomp.android;
 import android.app.NativeActivity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -13,6 +14,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -22,6 +24,7 @@ import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
@@ -38,8 +41,14 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import org.json.JSONObject;
 
 public class MainActivity extends NativeActivity {
     static {
@@ -49,65 +58,83 @@ public class MainActivity extends NativeActivity {
     public static native void nativeSetTouchState(int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
     public static native void nativeSetGameDir(String path);
     public static native float nativeGetFps();
-    public static native void nativeSetGraphicsOptions(
-        int resCapH, int shadowMax, int fpsCap,
-        int screenMode, boolean nearestUpscale, int maxAniso,
-        boolean skipFxaa, boolean skipGrain, boolean skipBloom,
-        boolean skipShadowBlur, boolean halfRateShadows, boolean halfResTex);
-    public static native void nativeSetShaderOptions(boolean asyncShaders);
+    public static native float[] nativeGetPerfSnapshot();
+    public static native void nativeSetDisplayOptions(int fpsCap, int maxAniso, int mipBiasTenths, boolean asyncShaders);
+    public static native void nativeSetAudioVolume(float gain);
+    public static native void nativeSetThermalMode(int mode);
+    public static native String nativeGetGpuInfo();
+    public static native void nativeSetCustomVulkanDriver(String hookDir, String tmpDir, String driverDir, String driverLib, String driverLabel);
+    public static native String nativeGetVulkanDriverStatus();
+    public static native void nativeSaveShaderCache();
     public static native void nativeClearShaderCache();
-    public static native int[] nativeGetPrewarmProgress();
-    public static native int[] nativeGetPrepProgress();
+    public static native int[] nativeGetShaderProgress();
+    public static native int[] nativeGetStartupShaderState();
+    public static native void nativeSkipStartupShaders();
     public static native String nativeGetPrepError();
     public static native boolean nativePollPhysicalGamepad();
-    public static native void nativeSetCheats(boolean doorSkip, boolean godMode, boolean infAmmo, boolean skipIntro, boolean infInk);
-    public static native void nativeTriggerCheatAction(int action);
+    public static native void nativeSetGamepadTuning(float camSens, boolean invertCamY, float deadzone);
 
     private static final String TAG = "DMC4Recomp";
     private static final int REQ_TREE = 1001;
     private static final int REQ_STORAGE = 1002;
+    private static final int REQ_DRIVER_ZIP = 1003;
     private static final String PREFS = "dmc4_recomp_prefs";
+
+    // Preferences keys (preserved existing keys for seamless upgrades!)
     private static final String KEY_DIR = "game_dir";
-    private static final String KEY_SHOW_FPS = "show_fps";
+    private static final String KEY_DRV_DIR = "vk_drv_dir";
+    private static final String KEY_DRV_LIB = "vk_drv_lib";
+    private static final String KEY_DRV_NAME = "vk_drv_name";
+    private static final String KEY_HUD_MODE = "hud_mode";            // 0=Off, 1=FPS, 2=Compact, 3=Full
+    private static final String KEY_HUD_POS = "hud_pos";              // 0=Top-Left, 1=Top-Center, 2=Top-Right
+    private static final String KEY_SHOW_FPS_LEGACY = "show_fps";
+    private static final String KEY_FPS_CAP = "fps_cap";              // 30, 40, 45, 50, 60, 120, 0(Max)
+    private static final String KEY_THERMAL_MODE = "thermal_mode";    // 0=Cool, 1=Balanced, 2=Max Perf
+    private static final String KEY_ASYNC_SHADERS = "gfx_async_shaders";
+    private static final String KEY_SHADER_HUD = "gfx_shader_hud";
+    private static final String KEY_ANISO = "gfx_aniso";              // 0=Default, 1=Off, 4, 8, 16
+    private static final String KEY_MIP_BIAS = "gfx_mip_bias";        // -5, 0, 5, 10 (tenths)
+    private static final String KEY_AUDIO_VOL = "audio_vol_pct";      // 0..150
+    private static final String KEY_BRIGHTNESS = "screen_bright_pct"; // -1=Auto, 15..100
+    private static final String KEY_KEEP_AWAKE = "keep_awake";
+
     private static final String KEY_OPACITY = "ctrl_opacity";
     private static final String KEY_SCALE = "ctrl_scale";
-    private static final String KEY_RES_CAP = "res_cap_h";
-    private static final String KEY_SHADOW_MAX = "shadow_max";
-    private static final String KEY_FPS_CAP = "fps_cap";
-    private static final String KEY_ASYNC_SHADERS = "gfx_async_shaders";
-    private static final String KEY_SCREEN_MODE = "gfx_screen_mode";
-    private static final String KEY_NEAREST = "gfx_nearest";
-    private static final String KEY_ANISO = "gfx_aniso";
-    private static final String KEY_SKIP_FXAA = "gfx_skip_fxaa";
-    private static final String KEY_SKIP_GRAIN = "gfx_skip_grain";
-    private static final String KEY_SKIP_BLOOM = "gfx_skip_bloom";
-    private static final String KEY_SKIP_SH_BLUR = "gfx_skip_sh_blur";
-    private static final String KEY_HALF_SH = "gfx_half_sh";
-    private static final String KEY_HALF_TEX = "gfx_half_tex";
     private static final String KEY_AUTO_HIDE_PAD = "ctrl_auto_hide_pad";
     private static final String KEY_HAPTICS = "ctrl_haptics";
     private static final String KEY_DYNAMIC_LS = "ctrl_dynamic_ls";
-    private static final String KEY_CTRL_STYLE = "ctrl_style";
-    private static final String KEY_AIM_MODE = "ctrl_aim_mode";
-    private static final String KEY_QUICK_FIRE = "ctrl_quick_fire";
-    private static final String KEY_QF_AIM_RT = "ctrl_qf_aim_rt";
-    private static final String KEY_QF_BTN_X = "ctrl_qf_btn_x";
-    private static final String KEY_CHEAT_DOOR_SKIP = "cheat_door_skip";
-    private static final String KEY_CHEAT_GOD_MODE = "cheat_god_mode";
-    private static final String KEY_CHEAT_INF_AMMO = "cheat_inf_ammo";
-    private static final String KEY_CHEAT_SKIP_INTRO = "cheat_skip_intro";
-    private static final String KEY_CHEAT_INF_INK = "cheat_inf_ink";
+    private static final String KEY_CTRL_STYLE = "ctrl_style";        // 0=Classic, 1=Modern Action Icons
+    private static final String KEY_AIM_MODE = "ctrl_aim_mode";       // 0=Hold, 1=Toggle, 2=Slide
+    private static final String KEY_QUICK_FIRE = "ctrl_quick_fire";   // Show Quick-Combo button
+    private static final String KEY_COMBO_ACTION = "ctrl_combo_act";  // 0=Lock+ATK(Y), 1=Lock+GUN(X), 2=Lock+STYLE(B)
+    private static final String KEY_TOUCH_DRAG_CAM = "ctrl_drag_cam";
+    private static final String KEY_CAM_MODE = "ctrl_cam_mode";       // 0=Right Stick, 1=Screen Drag (Hide RS), 2=Both
+    private static final String KEY_CAM_SENS = "ctrl_cam_sens_pct";   // 50..300
+    private static final String KEY_DRAG_SENS = "ctrl_drag_sens_pct"; // 50..500
+    private static final String KEY_INVERT_CAM_Y = "ctrl_invert_y";
+    private static final String KEY_DEADZONE = "ctrl_deadzone_pct";   // 0..25
 
-    private static final int[] RES_VALUES = new int[] { 360, 480, 520, 540, 720, 900, 1080, 0 };
-    private static final String[] RES_LABELS = new String[] { "360p", "480p", "520p", "540p", "720p", "900p", "1080p", "Native" };
-    private static final int[] SHADOW_VALUES = new int[] { 768, 1536, 3072, 0 };
-    private static final String[] SHADOW_LABELS = new String[] { "Ultra Low", "Low", "Med", "Native" };
-    private static final int[] FPS_VALUES = new int[] { 30, 60, 120, 0 };
-    private static final String[] FPS_LABELS = new String[] { "30", "60", "120", "Max" };
-    private static final int[] ANISO_VALUES = new int[] { 1, 2, 4, 8 };
-    private static final String[] ANISO_LABELS = new String[] { "Off", "2x", "4x", "8x" };
-    private static final int[] SCREEN_VALUES = new int[] { 0, 1, 2, 3 };
-    private static final String[] SCREEN_LABELS = new String[] { "Fit", "Smart", "Zoom", "Stretch" };
+    private static final int[] FPS_VALUES = new int[] { 30, 40, 45, 50, 60, 120, 0 };
+    private static final String[] FPS_LABELS = new String[] { "30", "40", "45", "50", "60", "120", "Max" };
+    private static final String[] THERMAL_LABELS = new String[] { "Cool (Low Heat)", "Balanced", "Max Perf" };
+    private static final String[] CAM_MODE_LABELS = new String[] { "Right Stick", "Screen Drag (No RS)", "Stick + Drag" };
+    private static final String[] HUD_LABELS = new String[] { "Off", "FPS", "Compact", "Full" };
+    private static final String[] HUD_POS_LABELS = new String[] { "Top-Left", "Top-Center", "Top-Right" };
+    private static final int[] ANISO_VALUES = new int[] { 0, 1, 4, 8, 16 };
+    private static final String[] ANISO_LABELS = new String[] { "Default", "Off", "4x", "8x", "16x" };
+    private static final int[] MIP_VALUES = new int[] { -5, 0, 5, 10 };
+    private static final String[] MIP_LABELS = new String[] { "Sharp", "Default", "Smooth", "Fast" };
+    private static final String[] COMBO_LABELS = new String[] { "Lock + ATK", "Lock + GUN", "Lock + STYLE" };
+
+    // Colors (DMC4 obsidian + crimson/cobalt theme)
+    private static final int COL_CARD_BG     = 0xF010141D;
+    private static final int COL_PANEL_BG    = 0xFF171D2B;
+    private static final int COL_BTN_OFF     = 0xFF232B3D;
+    private static final int COL_BTN_ON      = 0xFF0277BD;
+    private static final int COL_BTN_ON_STRK = 0xCC81D4FA;
+    private static final int COL_CRIMSON     = 0xFFB71C1C;
+    private static final int COL_TAB_ON      = 0xFF1565C0;
+    private static final int COL_TAB_OFF     = 0xFF1A2030;
 
     private PopupWindow overlayPopup;
     private TouchOverlayView touchView;
@@ -115,77 +142,115 @@ public class MainActivity extends NativeActivity {
     private TextView statusText;
     private Button permBtn;
 
-    private FrameLayout prewarmPanel;
-    private TextView prewarmText;
-    private TextView prewarmSubText;
-    private ProgressBar prewarmBar;
-    private TextView shaderCacheInfoText;
-    private CheckBox asyncShadersCheckBox;
-    private boolean asyncShaders = true;
+    // Live HUD, Startup Shader Pre-Compiler & In-Game Shader Pill
+    private TextView hudText;
+    private FrameLayout startupShaderPanel;
+    private TextView startupShaderTitle;
+    private TextView startupShaderSub;
+    private ProgressBar startupShaderBar;
+    private FrameLayout shaderHudPanel;
+    private TextView shaderHudTitle;
+    private TextView shaderHudSub;
+    private ProgressBar shaderHudBar;
     private long shaderHudHideAtMs = 0L;
 
-    private TextView fpsText;
-    private FrameLayout settingsBackdrop;
-    private FrameLayout controlsBackdrop;
-    private FrameLayout cheatsBackdrop;
-    private CheckBox fpsCheckBox;
-    private Button[] resBtns = new Button[RES_VALUES.length];
-    private Button[] shadowBtns = new Button[SHADOW_VALUES.length];
+    // Unified 4-Tab Menu
+    private FrameLayout menuBackdrop;
+    private TextView menuStatusChip;
+    private Button[] tabBtns = new Button[4];
+    private LinearLayout[] tabPages = new LinearLayout[4];
+    private int activeTab = 0;
+    private LinearLayout editBar;
+
+    // Tab 0: Performance controls
     private Button[] fpsBtns = new Button[FPS_VALUES.length];
+    private TextView fpsNoteText;
+    private Button[] thermalBtns = new Button[THERMAL_LABELS.length];
+    private TextView thermalNoteText;
+    private Button[] hudModeBtns = new Button[HUD_LABELS.length];
+    private Button[] hudPosBtns = new Button[HUD_POS_LABELS.length];
+    private CheckBox asyncShadersCheckBox;
+    private CheckBox shaderHudCheckBox;
+    private TextView shaderCacheInfoText;
+
+    // Tab 1: Visuals & Audio controls
     private Button[] anisoBtns = new Button[ANISO_VALUES.length];
-    private Button[] screenBtns = new Button[SCREEN_VALUES.length];
-    private Button linearBtn, nearestBtn;
-    private Button lsFixedBtn, lsDynamicBtn;
+    private Button[] mipBtns = new Button[MIP_VALUES.length];
+    private TextView audioVolLabel;
+    private SeekBar audioVolSeek;
+    private TextView brightLabel;
+    private SeekBar brightSeek;
+    private Button brightAutoBtn;
+    private CheckBox keepAwakeCheckBox;
+
+    // Tab 2: Controls UI
     private Button styleClassicBtn, styleModernBtn;
     private TextView styleModeNote;
-    private int controlStyle = 0; // 0=Classic (Xbox), 1=Modern (DMC4 Action Icons)
     private Button aimTradBtn, aimToggleBtn, aimSlideBtn;
     private TextView aimModeNote;
-    private CheckBox quickFireCheckBox;
-    private LinearLayout qfConfigRow;
-    private Button qfAimRbBtn, qfAimRtBtn, qfBtnABtn, qfBtnXBtn;
-    private CheckBox fxaaCheckBox, grainCheckBox, bloomCheckBox;
-    private CheckBox shBlurCheckBox, halfShCheckBox, halfTexCheckBox;
-    private CheckBox autoHidePadCheckBox, hapticsCheckBox;
-    private CheckBox doorSkipCheckBox, godModeCheckBox, infAmmoCheckBox, skipIntroCheckBox, infInkCheckBox;
-    private Button restartBtn;
-    private TextView gfxNoteText;
+    private CheckBox quickComboCheckBox;
+    private LinearLayout comboRow;
+    private Button[] comboBtns = new Button[COMBO_LABELS.length];
+    private Button lsFixedBtn, lsDynamicBtn;
+    private Button[] camModeBtns = new Button[CAM_MODE_LABELS.length];
+    private TextView camModeNote;
+    private TextView dragSensLabel;
+    private SeekBar dragSensSeek;
+    private CheckBox invertCamYCheckBox;
+    private TextView camSensLabel;
+    private SeekBar camSensSeek;
+    private TextView deadzoneLabel;
+    private SeekBar deadzoneSeek;
+    private CheckBox autoHidePadCheckBox;
+    private CheckBox hapticsCheckBox;
     private TextView opacityLabel;
     private SeekBar opacitySeek;
     private TextView scaleLabel;
     private SeekBar scaleSeek;
-    private LinearLayout editBar;
 
-    private boolean showFps = false;
+    // Tab 3: System UI
+    private TextView sysInfoText;
+    private TextView sysDriverInfoText;
+    private Button sysDriverResetBtn;
+    private TextView setupDriverText;
+    private Button setupDriverResetBtn;
+
+    // State
+    private int hudMode = 1;           // 0=Off, 1=FPS, 2=Compact, 3=Full
+    private int hudPos = 0;            // 0=Top-Left, 1=Top-Center, 2=Top-Right
+    private int fpsCap = 0;
+    private int thermalMode = 1;       // 0=Cool, 1=Balanced, 2=Max Perf
+    private boolean asyncShaders = true;
+    private boolean showShaderHud = true;
+    private int gfxAniso = 0;
+    private int gfxMipBias = 0;
+    private int audioVolPct = 100;
+    private int brightPct = -1;        // -1 = Auto
+    private boolean keepAwake = true;
+
     private float ctrlOpacity = 1.0f;
     private float ctrlScale = 1.0f;
-    private int resCapH = 720;
-    private int shadowMax = 1536;
-    private int fpsCap = 0;
-    private int screenMode = 0;
-    private boolean gfxNearest = false;
-    private int gfxAniso = 4;
-    private boolean skipFxaa = false;
-    private boolean skipGrain = false;
-    private boolean skipBloom = false;
-    private boolean skipShadowBlur = false;
-    private boolean halfRateShadows = false;
-    private boolean halfResTex = false;
     private boolean autoHidePad = true;
     private boolean touchHaptics = false;
     private boolean dynamicLs = true;
-    private int aimMode = 0; // 0=Traditional (Hold), 1=Toggle Aim, 2=Slide Aim->Fire
-    private boolean showQuickFire = false;
-    private boolean qfAimRt = false; // false=RB, true=RT
-    private boolean qfBtnX = false;  // false=A, true=X
-    private boolean cheatDoorSkip = false;
-    private boolean cheatGodMode = false;
-    private boolean cheatInfAmmo = false;
-    private boolean cheatSkipIntro = false;
-    private boolean cheatInfInk = false;
-    private int bootResCapH = 720;
-    private int bootShadowMax = 1536;
-    private boolean bootHalfResTex = false;
+    private int controlStyle = 0;      // 0=Classic (Xbox), 1=Modern (DMC4 Action Icons)
+    private int aimMode = 0;           // 0=Hold, 1=Toggle, 2=Slide
+    private boolean showQuickCombo = false;
+    private int comboAction = 0;       // 0=Lock+ATK(Y), 1=Lock+GUN(X), 2=Lock+STYLE(B)
+    private int camMode = 1;           // 0=Right Stick, 1=Screen Drag (Hide RS), 2=Stick+Drag
+    private int camSensPct = 100;
+    private int dragSensPct = 150;     // 50..500% dedicated right screen-drag camera speed
+    private boolean invertCamY = false;
+    private int deadzonePct = 8;
+
+    private float lastBattTempC = 0f;
+    private long lastTempPollMs = 0L;
+    private String cachedGpuInfo = "";
+    private String customDrvDir = "";
+    private String customDrvLib = "";
+    private String customDrvName = "";
+    private boolean driverRestartPending = false;
+
     private boolean launched = false;
     private boolean resumed = false;
     private boolean changingFolder = false;
@@ -197,96 +262,167 @@ public class MainActivity extends NativeActivity {
         public void run() {
             if (!resumed) return;
             if (launched) {
-                if (showFps && fpsText != null) {
-                    float fps = 0f;
+                float[] snap = null;
+                try { snap = nativeGetPerfSnapshot(); } catch (Throwable ignored) {}
+                float fps = 0f;
+                if (snap != null && snap.length >= 12 && snap[0] > 0f) {
+                    fps = snap[0];
+                } else {
                     try { fps = nativeGetFps(); } catch (Throwable ignored) {}
-                    fpsText.setText(String.format(Locale.US, "%.1f FPS", fps));
-                    if (fps >= 28f) fpsText.setTextColor(0xFF66EE77);
-                    else if (fps >= 18f) fpsText.setTextColor(0xFFFFD54F);
-                    else fpsText.setTextColor(0xFFFF6E6E);
                 }
+
+                // Update On-Screen Performance HUD
+                if (hudMode > 0 && hudText != null) {
+                    if (hudMode == 1) {
+                        hudText.setText(String.format(Locale.US, "%.1f FPS", fps));
+                    } else if (hudMode == 2) {
+                        float fms = (snap != null && snap.length >= 2 && snap[1] > 0f) ? snap[1] : (fps > 0f ? 1000f / fps : 0f);
+                        hudText.setText(String.format(Locale.US, "%.1f FPS · %.1fms", fps, fms));
+                    } else if (snap != null && snap.length >= 12) {
+                        int bbw = Math.round(snap[5]), bbh = Math.round(snap[6]);
+                        int draws = Math.round(snap[7]);
+                        int shComp = Math.round(snap[10]);
+                        String resStr = (bbw > 0 && bbh > 0) ? (bbw + "x" + bbh) : "init";
+                        float tC = getBatteryTempC();
+                        String tStr = tC > 0f ? String.format(Locale.US, " · %.1f°C", tC) : "";
+                        hudText.setText(String.format(Locale.US,
+                            "%.1f FPS (%.1fms) · %s%s\nCPU %.1fms · D3D %.1fms · %d drw · %d sh",
+                            fps, snap[1], resStr, tStr, snap[2], snap[3], draws, shComp));
+                    } else {
+                        hudText.setText(String.format(Locale.US, "%.1f FPS", fps));
+                    }
+                    float target = fpsCap > 0 ? (fpsCap * 0.92f) : 55f;
+                    float mid = fpsCap > 0 ? (fpsCap * 0.72f) : 38f;
+                    if (fps >= target) hudText.setTextColor(0xFF66EE77);
+                    else if (fps >= mid) hudText.setTextColor(0xFFFFD54F);
+                    else hudText.setTextColor(0xFFFF6E6E);
+                }
+
+                // Update menu live chips & System tab if menu is currently open
+                boolean menuOpen = (menuBackdrop != null && menuBackdrop.getVisibility() == View.VISIBLE);
+                if (menuOpen) {
+                    if (menuStatusChip != null) {
+                        int bbw = (snap != null && snap.length >= 7) ? Math.round(snap[5]) : 0;
+                        int bbh = (snap != null && snap.length >= 7) ? Math.round(snap[6]) : 0;
+                        String res = (bbw > 0 && bbh > 0) ? (bbw + "x" + bbh + " · ") : "";
+                        float tC = getBatteryTempC();
+                        String tStr = tC > 0f ? String.format(Locale.US, " · %.1f°C", tC) : "";
+                        menuStatusChip.setText(String.format(Locale.US, "%s%.1f FPS%s", res, fps, tStr));
+                    }
+                    updateSystemInfo(snap);
+                }
+
+                // Auto-hide touch overlay if physical gamepad is used
                 if (autoHidePad && touchView != null) {
                     try {
                         if (nativePollPhysicalGamepad()) touchView.setHidden(true);
                     } catch (Throwable ignored) {}
                 }
-                if (prewarmPanel != null) {
-                    try {
-                        int[] prep = nativeGetPrepProgress();
-                        if (prep != null && prep.length >= 3 && prep[0] != 0) {
-                            int st = prep[0], d = prep[1], tot = prep[2];
-                            if (st < 0) {
-                                String err = "";
-                                try { err = nativeGetPrepError(); } catch (Throwable ignored2) {}
-                                prepErrorMsg = (err != null && !err.isEmpty())
-                                    ? err : "Failed to prepare game files in selected folder.";
-                                prewarmPanel.setVisibility(View.GONE);
-                                launched = false;
-                                refreshSetupState();
-                                uiHandler.postDelayed(this, 400);
-                                return;
-                            }
-                            prewarmPanel.setVisibility(View.VISIBLE);
-                            if (st == 1) {
-                                prewarmBar.setIndeterminate(true);
-                                prewarmText.setText("Booting DMC4 SE...");
-                            } else if (st == 2) {
-                                prewarmBar.setIndeterminate(tot <= 0);
-                                if (tot > 0) {
-                                    prewarmBar.setMax(tot);
-                                    prewarmBar.setProgress(Math.min(d, tot));
-                                }
-                                prewarmText.setText("Scanning Shader Archives... " + d + " / " + tot);
+
+                // Startup Shader Pre-Compilation Screen (before gameplay starts)
+                int startupPhase = 4;
+                try {
+                    int[] ss = nativeGetStartupShaderState();
+                    if (ss != null && ss.length >= 4 && startupShaderPanel != null) {
+                        startupPhase = ss[0];
+                        int phase = ss[0], sDone = ss[1], sTot = ss[2], sStates = ss[3];
+                        if (phase == 1 || phase == 2 || phase == 3) {
+                            startupShaderPanel.setVisibility(View.VISIBLE);
+                            if (shaderHudPanel != null) shaderHudPanel.setVisibility(View.GONE);
+                            if (phase == 3) {
+                                startupShaderBar.setIndeterminate(true);
+                                startupShaderTitle.setText("Auto-Saving Shader Cache...");
+                                startupShaderSub.setText("Persisting Vulkan pipelines & states (" + sStates + " cached)");
                             } else {
-                                prewarmBar.setIndeterminate(tot <= 0);
-                                if (tot > 0) {
-                                    prewarmBar.setMax(tot);
-                                    prewarmBar.setProgress(Math.min(d, tot));
-                                }
-                                prewarmText.setText("Converting Shaders to Vulkan... " + d + " / " + tot);
+                                int maxVal = Math.max(1, sTot);
+                                int curVal = Math.min(sDone, maxVal);
+                                int pct = (curVal * 100) / maxVal;
+                                startupShaderBar.setIndeterminate(false);
+                                startupShaderBar.setMax(maxVal);
+                                startupShaderBar.setProgress(curVal);
+                                String label = (phase == 1) ? "Pre-Compiling Cached Pipelines" : "Compiling Startup Shaders";
+                                startupShaderTitle.setText(label + "  " + curVal + " / " + maxVal + " (" + pct + "%)");
+                                startupShaderSub.setText("Compiling before gameplay so combat stays stutter-free · Auto-saves when done");
                             }
-                            if (prewarmSubText != null) {
-                                prewarmSubText.setText("One-time on-device setup — cached for instant future launches");
-                            }
-                            uiHandler.postDelayed(this, 100);
+                            uiHandler.postDelayed(this, 80);
                             return;
+                        } else if (startupShaderPanel.getVisibility() == View.VISIBLE) {
+                            startupShaderPanel.setVisibility(View.GONE);
                         }
-                        int[] pw = nativeGetPrewarmProgress();
-                        if (pw != null && pw.length >= 3) {
-                            int done = pw[0], tot = pw[1], cached = pw[2];
-                            if (shaderCacheInfoText != null) {
-                                shaderCacheInfoText.setText("Vulkan Shader Cache: " + cached + " pipelines cached on disk");
+                    }
+                } catch (Throwable ignored) {}
+
+                // Live Vulkan shader compilation progress pill & cache status
+                try {
+                    int[] pw = nativeGetShaderProgress();
+                    if (pw != null && pw.length >= 3) {
+                        int done = pw[0], tot = pw[1], cached = pw[2];
+                        float kb = (snap != null && snap.length >= 12) ? snap[11] : 0f;
+                        if (shaderCacheInfoText != null) {
+                            if (kb >= 1024f) {
+                                shaderCacheInfoText.setText(String.format(Locale.US,
+                                    "Cache: %d pipelines (%.1f MB on disk)", cached, kb / 1024f));
+                            } else if (kb > 0f) {
+                                shaderCacheInfoText.setText(String.format(Locale.US,
+                                    "Cache: %d pipelines (%.0f KB on disk)", cached, kb));
+                            } else {
+                                shaderCacheInfoText.setText("Cache: " + cached + " pipelines (auto-saved)");
                             }
+                        }
+                        if (shaderHudPanel != null) {
                             long nowMs = android.os.SystemClock.uptimeMillis();
-                            if (tot > 0 && done < tot) {
+                            if (showShaderHud && tot > 0 && done < tot) {
                                 shaderHudHideAtMs = nowMs + 900L;
-                                prewarmPanel.setVisibility(View.VISIBLE);
-                                prewarmBar.setIndeterminate(false);
-                                prewarmBar.setMax(tot);
-                                prewarmBar.setProgress(Math.min(done, tot));
-                                prewarmText.setText("Compiling Shaders... " + done + " / " + tot);
-                                if (prewarmSubText != null) {
-                                    prewarmSubText.setText("Async Vulkan Cache (" + cached + " cached) — zero stutter");
-                                }
-                                uiHandler.postDelayed(this, 150);
+                                shaderHudPanel.setVisibility(View.VISIBLE);
+                                shaderHudBar.setIndeterminate(false);
+                                shaderHudBar.setMax(tot);
+                                shaderHudBar.setProgress(Math.min(done, tot));
+                                shaderHudTitle.setText("Compiling Shaders... " + done + " / " + tot);
+                                shaderHudSub.setText("Async Vulkan Cache (" + cached + " cached) — zero stutter");
+                                uiHandler.postDelayed(this, 160);
                                 return;
-                            } else if (prewarmPanel.getVisibility() == View.VISIBLE) {
-                                if (nowMs < shaderHudHideAtMs) {
-                                    prewarmBar.setMax(Math.max(1, tot));
-                                    prewarmBar.setProgress(Math.max(1, tot));
-                                    prewarmText.setText("Shaders Cached (" + cached + " pipelines)");
+                            } else if (shaderHudPanel.getVisibility() == View.VISIBLE) {
+                                if (showShaderHud && nowMs < shaderHudHideAtMs) {
+                                    shaderHudBar.setMax(Math.max(1, tot));
+                                    shaderHudBar.setProgress(Math.max(1, tot));
+                                    shaderHudTitle.setText("Shaders Cached (" + cached + " pipelines)");
                                     uiHandler.postDelayed(this, 250);
                                     return;
                                 }
-                                prewarmPanel.setVisibility(View.GONE);
+                                shaderHudPanel.setVisibility(View.GONE);
                             }
                         }
-                    } catch (Throwable ignored) {}
-                }
+                    }
+                } catch (Throwable ignored) {}
             }
-            uiHandler.postDelayed(this, 400);
+            boolean booting = (launched && startupShaderPanel != null);
+            boolean needFastPoll = (hudMode > 0) ||
+                (menuBackdrop != null && menuBackdrop.getVisibility() == View.VISIBLE);
+            int pollDelayMs = needFastPoll ? 500 : 1000;
+            if (booting) {
+                try {
+                    int[] ss2 = nativeGetStartupShaderState();
+                    if (ss2 != null && ss2.length >= 1 && ss2[0] != 4) pollDelayMs = 120;
+                } catch (Throwable ignored) {}
+            }
+            uiHandler.postDelayed(this, pollDelayMs);
         }
     };
+
+    private float getBatteryTempC() {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (lastTempPollMs == 0L || (now - lastTempPollMs) >= 3000L) {
+            lastTempPollMs = now;
+            try {
+                Intent bi = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                if (bi != null) {
+                    int tenths = bi.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0);
+                    if (tenths > 0) lastBattTempC = tenths / 10f;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return lastBattTempC;
+    }
 
     private int dp(int v) {
         return Math.round(TypedValue.applyDimension(
@@ -304,7 +440,6 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams wlp = getWindow().getAttributes();
             wlp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
@@ -312,27 +447,32 @@ public class MainActivity extends NativeActivity {
         }
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        showFps = sp.getBoolean(KEY_SHOW_FPS, false);
-        ctrlOpacity = clamp(sp.getFloat(KEY_OPACITY, 1.0f), 0.15f, 1.0f);
-        ctrlScale = clamp(sp.getFloat(KEY_SCALE, 1.0f), 0.60f, 1.50f);
-        resCapH = sp.getInt(KEY_RES_CAP, 720);
-        if (!inArray(resCapH, RES_VALUES)) resCapH = 720;
-        shadowMax = sp.getInt(KEY_SHADOW_MAX, 1536);
-        if (!inArray(shadowMax, SHADOW_VALUES)) shadowMax = 1536;
+        if (sp.contains(KEY_HUD_MODE)) {
+            hudMode = sp.getInt(KEY_HUD_MODE, 1);
+        } else {
+            hudMode = sp.getBoolean(KEY_SHOW_FPS_LEGACY, true) ? 1 : 0;
+        }
+        if (hudMode < 0 || hudMode >= HUD_LABELS.length) hudMode = 1;
+        hudPos = sp.getInt(KEY_HUD_POS, 0);
+        if (hudPos < 0 || hudPos >= HUD_POS_LABELS.length) hudPos = 0;
+
         fpsCap = sp.getInt(KEY_FPS_CAP, 0);
         if (!inArray(fpsCap, FPS_VALUES)) fpsCap = 0;
+        thermalMode = sp.getInt(KEY_THERMAL_MODE, 1);
+        if (thermalMode < 0 || thermalMode > 2) thermalMode = 1;
         asyncShaders = sp.getBoolean(KEY_ASYNC_SHADERS, true);
-        screenMode = sp.getInt(KEY_SCREEN_MODE, 0);
-        if (!inArray(screenMode, SCREEN_VALUES)) screenMode = 0;
-        gfxNearest = sp.getBoolean(KEY_NEAREST, false);
-        gfxAniso = sp.getInt(KEY_ANISO, 4);
-        if (!inArray(gfxAniso, ANISO_VALUES)) gfxAniso = 4;
-        skipFxaa = sp.getBoolean(KEY_SKIP_FXAA, false);
-        skipGrain = sp.getBoolean(KEY_SKIP_GRAIN, false);
-        skipBloom = sp.getBoolean(KEY_SKIP_BLOOM, false);
-        skipShadowBlur = sp.getBoolean(KEY_SKIP_SH_BLUR, false);
-        halfRateShadows = sp.getBoolean(KEY_HALF_SH, false);
-        halfResTex = sp.getBoolean(KEY_HALF_TEX, false);
+        showShaderHud = sp.getBoolean(KEY_SHADER_HUD, true);
+        gfxAniso = sp.getInt(KEY_ANISO, 0);
+        if (!inArray(gfxAniso, ANISO_VALUES)) gfxAniso = 0;
+        gfxMipBias = sp.getInt(KEY_MIP_BIAS, 0);
+        if (!inArray(gfxMipBias, MIP_VALUES)) gfxMipBias = 0;
+        audioVolPct = Math.max(0, Math.min(150, sp.getInt(KEY_AUDIO_VOL, 100)));
+        brightPct = sp.getInt(KEY_BRIGHTNESS, -1);
+        if (brightPct != -1) brightPct = Math.max(15, Math.min(100, brightPct));
+        keepAwake = sp.getBoolean(KEY_KEEP_AWAKE, true);
+
+        ctrlOpacity = clamp(sp.getFloat(KEY_OPACITY, 1.0f), 0.15f, 1.0f);
+        ctrlScale = clamp(sp.getFloat(KEY_SCALE, 1.0f), 0.60f, 1.50f);
         autoHidePad = sp.getBoolean(KEY_AUTO_HIDE_PAD, true);
         touchHaptics = sp.getBoolean(KEY_HAPTICS, false);
         dynamicLs = sp.getBoolean(KEY_DYNAMIC_LS, true);
@@ -340,38 +480,46 @@ public class MainActivity extends NativeActivity {
         if (controlStyle < 0 || controlStyle > 1) controlStyle = 0;
         aimMode = sp.getInt(KEY_AIM_MODE, 0);
         if (aimMode < 0 || aimMode > 2) aimMode = 0;
-        showQuickFire = sp.getBoolean(KEY_QUICK_FIRE, false);
-        qfAimRt = sp.getBoolean(KEY_QF_AIM_RT, false);
-        qfBtnX = sp.getBoolean(KEY_QF_BTN_X, false);
-        cheatDoorSkip = sp.getBoolean(KEY_CHEAT_DOOR_SKIP, false);
-        cheatGodMode = sp.getBoolean(KEY_CHEAT_GOD_MODE, false);
-        cheatInfAmmo = sp.getBoolean(KEY_CHEAT_INF_AMMO, false);
-        cheatSkipIntro = sp.getBoolean(KEY_CHEAT_SKIP_INTRO, false);
-        cheatInfInk = sp.getBoolean(KEY_CHEAT_INF_INK, false);
-        bootResCapH = resCapH;
-        bootShadowMax = shadowMax;
-        bootHalfResTex = halfResTex;
-        pushGraphicsOptions();
-        pushCheats();
+        showQuickCombo = sp.getBoolean(KEY_QUICK_FIRE, false);
+        comboAction = sp.getInt(KEY_COMBO_ACTION, 0);
+        if (comboAction < 0 || comboAction >= COMBO_LABELS.length) comboAction = 0;
+        if (sp.contains(KEY_CAM_MODE)) {
+            camMode = sp.getInt(KEY_CAM_MODE, 1);
+        } else {
+            camMode = sp.getBoolean(KEY_TOUCH_DRAG_CAM, true) ? 1 : 0;
+        }
+        if (camMode < 0 || camMode > 2) camMode = 1;
+        camSensPct = Math.max(50, Math.min(300, sp.getInt(KEY_CAM_SENS, 100)));
+        dragSensPct = Math.max(50, Math.min(500, sp.getInt(KEY_DRAG_SENS, 150)));
+        invertCamY = sp.getBoolean(KEY_INVERT_CAM_Y, false);
+        deadzonePct = Math.max(0, Math.min(25, sp.getInt(KEY_DEADZONE, 8)));
+
+        customDrvDir = sp.getString(KEY_DRV_DIR, "");
+        customDrvLib = sp.getString(KEY_DRV_LIB, "");
+        customDrvName = sp.getString(KEY_DRV_NAME, "");
+        pushCustomDriverConfig();
+
+        applyWindowFlags();
+        pushAllNativeOptions();
 
         FrameLayout root = new FrameLayout(this);
 
-        touchView = new TouchOverlayView(this, sp, this::openSettingsMenu);
+        touchView = new TouchOverlayView(this, sp, this::openMenu);
         touchView.setControlOpacity(ctrlOpacity);
         touchView.setControlScale(ctrlScale);
         touchView.setHapticsEnabled(touchHaptics);
         touchView.setDynamicLeftStick(dynamicLs);
         touchView.setControlStyle(controlStyle);
-        touchView.setAimOptions(aimMode, showQuickFire, qfAimRt, qfBtnX);
+        touchView.setCombatOptions(aimMode, showQuickCombo, comboAction);
+        touchView.setCameraTuning(camMode, camSensPct / 100f, dragSensPct / 100f, invertCamY, deadzonePct / 100f);
         root.addView(touchView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        buildFpsHud(root);
-        buildPrewarmUi(root);
+        buildPerfHud(root);
+        buildShaderHud(root);
+        buildStartupShaderScreen(root);
         buildEditBar(root);
-        buildSettingsUi(root);
-        buildControlsUi(root);
-        buildCheatsUi(root);
+        buildUnifiedMenu(root);
 
         buildSetupUi();
         root.addView(setupPanel, new FrameLayout.LayoutParams(
@@ -384,70 +532,212 @@ public class MainActivity extends NativeActivity {
         overlayPopup.setTouchable(true);
 
         refreshSetupState();
-        updateFpsVisibility();
+        updateHudLayoutAndVisibility();
         showOverlayWhenReady();
     }
 
-    private void buildFpsHud(FrameLayout root) {
-        fpsText = new TextView(this);
-        fpsText.setText("0.0 FPS");
-        fpsText.setTextColor(0xFF66EE77);
-        fpsText.setTextSize(13f);
-        fpsText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        fpsText.setPadding(dp(8), dp(4), dp(8), dp(4));
-        fpsText.setBackground(roundBg(0xB0101218, 6, 0x55FFFFFF, 1));
-        fpsText.setClickable(false);
-        fpsText.setFocusable(false);
+    private void applyWindowFlags() {
+        if (keepAwake) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.screenBrightness = (brightPct < 0)
+            ? WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            : (brightPct / 100f);
+        // Request native 120Hz (or matching 60Hz when capped at 30/60) so LTPO/adaptive displays
+        // don't drop from 120Hz down to 60Hz mid-gameplay when holding buttons or using a gamepad!
+        if (Build.VERSION.SDK_INT >= 23) {
+            try {
+                Display disp = (Build.VERSION.SDK_INT >= 30) ? getDisplay() : getWindowManager().getDefaultDisplay();
+                if (disp != null) {
+                    Display.Mode cur = disp.getMode();
+                    Display.Mode[] modes = disp.getSupportedModes();
+                    if (cur != null && modes != null && modes.length > 0) {
+                        float wantHz = (fpsCap == 30 || fpsCap == 60) ? 60f : 120f;
+                        Display.Mode best = null;
+                        float bestScore = Float.MAX_VALUE;
+                        for (Display.Mode m : modes) {
+                            if (m.getPhysicalWidth() != cur.getPhysicalWidth() ||
+                                m.getPhysicalHeight() != cur.getPhysicalHeight()) continue;
+                            float hz = m.getRefreshRate();
+                            float score = (wantHz >= 120f)
+                                ? -hz // pick highest supported refresh rate (120/144Hz)
+                                : Math.abs(hz - wantHz);
+                            if (best == null || score < bestScore) {
+                                best = m;
+                                bestScore = score;
+                            }
+                        }
+                        if (best != null) {
+                            lp.preferredDisplayModeId = best.getModeId();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        getWindow().setAttributes(lp);
+    }
+
+    private void pushCustomDriverConfig() {
+        try {
+            String hookDir = getApplicationInfo().nativeLibraryDir;
+            File tmp = new File(getCacheDir(), "adrenotools");
+            if (!tmp.exists()) tmp.mkdirs();
+            String drvDir = customDrvDir != null ? customDrvDir : "";
+            String drvLib = customDrvLib != null ? customDrvLib : "";
+            String drvLbl = customDrvName != null ? customDrvName : "";
+            if (!drvDir.isEmpty() && !drvLib.isEmpty()) {
+                File f = new File(drvDir, drvLib);
+                if (!f.isFile()) {
+                    drvDir = "";
+                    drvLib = "";
+                    drvLbl = "";
+                }
+            }
+            nativeSetCustomVulkanDriver(hookDir, tmp.getAbsolutePath(), drvDir, drvLib, drvLbl);
+        } catch (Throwable t) {
+            Log.e(TAG, "pushCustomDriverConfig failed", t);
+        }
+    }
+
+    private void pushAllNativeOptions() {
+        try {
+            nativeSetThermalMode(thermalMode);
+            nativeSetDisplayOptions(fpsCap, gfxAniso, gfxMipBias, asyncShaders);
+            nativeSetAudioVolume(audioVolPct / 100f);
+            nativeSetGamepadTuning(camSensPct / 100f, invertCamY, deadzonePct / 100f);
+        } catch (Throwable ignored) {}
+    }
+
+    private void buildPerfHud(FrameLayout root) {
+        hudText = new TextView(this);
+        hudText.setText("0.0 FPS");
+        hudText.setTextColor(0xFF66EE77);
+        hudText.setTextSize(12f);
+        hudText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        hudText.setPadding(dp(8), dp(4), dp(8), dp(4));
+        hudText.setBackground(roundBg(0xB80E121A, 7, 0x5581D4FA, 1));
+        hudText.setClickable(false);
+        hudText.setFocusable(false);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP | Gravity.START);
         lp.leftMargin = dp(10);
+        lp.rightMargin = dp(10);
         lp.topMargin = dp(8);
-        root.addView(fpsText, lp);
+        root.addView(hudText, lp);
     }
 
-    private void buildPrewarmUi(FrameLayout root) {
-        // Non-blocking sleek top-center floating HUD pill for live async Vulkan shader compilation
-        prewarmPanel = new FrameLayout(this);
-        prewarmPanel.setBackgroundColor(0x00000000);
-        prewarmPanel.setVisibility(View.GONE);
-        prewarmPanel.setClickable(false);
-        prewarmPanel.setFocusable(false);
+    private void updateHudLayoutAndVisibility() {
+        if (hudText == null) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) hudText.getLayoutParams();
+        if (hudPos == 0) lp.gravity = Gravity.TOP | Gravity.START;
+        else if (hudPos == 1) lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        else lp.gravity = Gravity.TOP | Gravity.END;
+        hudText.setLayoutParams(lp);
+        hudText.setVisibility((hudMode > 0 && launched) ? View.VISIBLE : View.GONE);
+        uiHandler.removeCallbacks(statusPoller);
+        if (launched && resumed) uiHandler.post(statusPoller);
+    }
+
+    private void buildShaderHud(FrameLayout root) {
+        shaderHudPanel = new FrameLayout(this);
+        shaderHudPanel.setBackgroundColor(0x00000000);
+        shaderHudPanel.setVisibility(View.GONE);
+        shaderHudPanel.setClickable(false);
+        shaderHudPanel.setFocusable(false);
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER_HORIZONTAL);
-        box.setPadding(dp(14), dp(8), dp(14), dp(8));
-        box.setBackground(roundBg(0xCC121722, 12, 0x884FC3F7, 1));
+        box.setPadding(dp(14), dp(7), dp(14), dp(7));
+        box.setBackground(roundBg(0xCC111722, 12, 0x884FC3F7, 1));
 
-        prewarmText = new TextView(this);
-        prewarmText.setText("Compiling Shaders...");
-        prewarmText.setTextColor(0xFFE1F5FE);
-        prewarmText.setTextSize(12.5f);
-        prewarmText.setTypeface(Typeface.DEFAULT_BOLD);
-        prewarmText.setPadding(0, 0, 0, dp(4));
-        box.addView(prewarmText);
+        shaderHudTitle = new TextView(this);
+        shaderHudTitle.setText("Compiling Shaders...");
+        shaderHudTitle.setTextColor(0xFFE1F5FE);
+        shaderHudTitle.setTextSize(12f);
+        shaderHudTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        shaderHudTitle.setPadding(0, 0, 0, dp(3));
+        box.addView(shaderHudTitle);
 
-        prewarmBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        prewarmBar.setIndeterminate(false);
-        prewarmBar.setMax(100);
-        prewarmBar.setProgress(0);
-        box.addView(prewarmBar, new LinearLayout.LayoutParams(dp(210), dp(8)));
+        shaderHudBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        shaderHudBar.setIndeterminate(false);
+        shaderHudBar.setMax(100);
+        shaderHudBar.setProgress(0);
+        box.addView(shaderHudBar, new LinearLayout.LayoutParams(dp(210), dp(7)));
 
-        prewarmSubText = new TextView(this);
-        prewarmSubText.setText("Cached automatically for fast future launches");
-        prewarmSubText.setTextColor(0xFFB0BEC5);
-        prewarmSubText.setTextSize(10.5f);
-        prewarmSubText.setPadding(0, dp(3), 0, 0);
-        box.addView(prewarmSubText);
+        shaderHudSub = new TextView(this);
+        shaderHudSub.setText("Async Vulkan Cache — zero stutter");
+        shaderHudSub.setTextColor(0xFFB0BEC5);
+        shaderHudSub.setTextSize(10f);
+        shaderHudSub.setPadding(0, dp(3), 0, 0);
+        box.addView(shaderHudSub);
 
         FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        blp.topMargin = dp(10);
-        prewarmPanel.addView(box, blp);
-        root.addView(prewarmPanel, new FrameLayout.LayoutParams(
+        blp.topMargin = dp(38);
+        shaderHudPanel.addView(box, blp);
+        root.addView(shaderHudPanel, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+    }
+
+    private void buildStartupShaderScreen(FrameLayout root) {
+        startupShaderPanel = new FrameLayout(this);
+        startupShaderPanel.setBackgroundColor(0xE80A0D14);
+        startupShaderPanel.setVisibility(View.GONE);
+        startupShaderPanel.setClickable(true);
+        startupShaderPanel.setFocusable(true);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setPadding(dp(26), dp(20), dp(26), dp(18));
+        card.setBackground(roundBg(COL_CARD_BG, 14, 0x994FC3F7, 1));
+
+        TextView hdr = new TextView(this);
+        hdr.setText("DEVIL MAY CRY 4 SE · PREPARING SHADERS");
+        hdr.setTextColor(0xFF81D4FA);
+        hdr.setTextSize(12f);
+        hdr.setTypeface(Typeface.DEFAULT_BOLD);
+        hdr.setPadding(0, 0, 0, dp(8));
+        card.addView(hdr);
+
+        startupShaderTitle = new TextView(this);
+        startupShaderTitle.setText("Pre-Compiling Cached Pipelines...");
+        startupShaderTitle.setTextColor(Color.WHITE);
+        startupShaderTitle.setTextSize(15.5f);
+        startupShaderTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        startupShaderTitle.setGravity(Gravity.CENTER);
+        startupShaderTitle.setPadding(0, 0, 0, dp(10));
+        card.addView(startupShaderTitle);
+
+        startupShaderBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        startupShaderBar.setIndeterminate(false);
+        startupShaderBar.setMax(100);
+        startupShaderBar.setProgress(0);
+        card.addView(startupShaderBar, new LinearLayout.LayoutParams(dp(320), dp(10)));
+
+        startupShaderSub = new TextView(this);
+        startupShaderSub.setText("Compiling before gameplay so combat stays stutter-free · Auto-saves when done");
+        startupShaderSub.setTextColor(0xFFB0BEC5);
+        startupShaderSub.setTextSize(11.5f);
+        startupShaderSub.setGravity(Gravity.CENTER);
+        startupShaderSub.setPadding(0, dp(8), 0, dp(12));
+        card.addView(startupShaderSub);
+
+        Button skipBtn = makeSmallBtn("Skip", 0xFF37474F);
+        skipBtn.setOnClickListener(v -> {
+            try { nativeSkipStartupShaders(); } catch (Throwable ignored) {}
+            startupShaderPanel.setVisibility(View.GONE);
+        });
+        card.addView(skipBtn);
+
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        startupShaderPanel.addView(card, clp);
+        root.addView(startupShaderPanel, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
     private void buildEditBar(FrameLayout root) {
@@ -455,29 +745,29 @@ public class MainActivity extends NativeActivity {
         editBar.setOrientation(LinearLayout.HORIZONTAL);
         editBar.setGravity(Gravity.CENTER_VERTICAL);
         editBar.setPadding(dp(12), dp(6), dp(12), dp(6));
-        editBar.setBackground(roundBg(0xE0141822, 10, 0xAA4FC3F7, 1));
+        editBar.setBackground(roundBg(0xE8121722, 10, 0xCC4FC3F7, 1));
         editBar.setVisibility(View.GONE);
 
         TextView hint = new TextView(this);
-        hint.setText("Move Mode: Drag any control");
+        hint.setText("Move Mode: Drag any button or stick");
         hint.setTextColor(Color.WHITE);
-        hint.setTextSize(13f);
+        hint.setTextSize(12.5f);
         hint.setTypeface(Typeface.DEFAULT_BOLD);
-        hint.setPadding(0, 0, dp(12), 0);
+        hint.setPadding(0, 0, dp(10), 0);
         editBar.addView(hint);
 
-        Button settingsBtn = makeSmallBtn("Settings", 0xFF3949AB);
-        settingsBtn.setOnClickListener(v -> {
+        Button menuBtn = makeSmallBtn("Menu", COL_TAB_ON);
+        menuBtn.setOnClickListener(v -> {
             setEditMode(false);
-            openSettingsMenu();
+            openMenuTab(2);
         });
-        editBar.addView(settingsBtn);
+        editBar.addView(menuBtn);
 
-        Button resetBtn = makeSmallBtn("Reset", 0xFF546E7A);
+        Button resetBtn = makeSmallBtn("Reset", 0xFF455A64);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rlp.leftMargin = dp(6);
-        resetBtn.setOnClickListener(v -> resetAllControlSettings());
+        resetBtn.setOnClickListener(v -> resetCurrentControlLayout());
         editBar.addView(resetBtn, rlp);
 
         Button doneBtn = makeSmallBtn("Done", 0xFF2E7D32);
@@ -504,975 +794,1219 @@ public class MainActivity extends NativeActivity {
         b.setMinimumHeight(0);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
-        b.setPadding(dp(12), dp(6), dp(12), dp(6));
+        b.setPadding(dp(10), dp(6), dp(10), dp(6));
         b.setBackground(roundBg(bgColor, 7, 0x44FFFFFF, 1));
         return b;
-    }
-
-    private void buildSettingsUi(FrameLayout root) {
-        settingsBackdrop = new FrameLayout(this);
-        settingsBackdrop.setBackgroundColor(0x66000000);
-        settingsBackdrop.setVisibility(View.GONE);
-        settingsBackdrop.setClickable(true);
-        settingsBackdrop.setOnClickListener(v -> closeSettingsMenu());
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(false);
-        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
-            dp(410), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
-        slp.topMargin = dp(10);
-        slp.bottomMargin = dp(10);
-
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(18), dp(14), dp(18), dp(14));
-        card.setBackground(roundBg(0xEE141720, 14, 0x66FFFFFF, 1));
-        card.setClickable(true);
-
-        LinearLayout headerRow = new LinearLayout(this);
-        headerRow.setOrientation(LinearLayout.HORIZONTAL);
-        headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        headerRow.setPadding(0, 0, 0, dp(8));
-
-        TextView title = new TextView(this);
-        title.setText("Graphics & Display");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(17f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        headerRow.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Button controlsBtn = makeSmallBtn("Controls", 0xFF0277BD);
-        controlsBtn.setOnClickListener(v -> openControlsMenu());
-        headerRow.addView(controlsBtn);
-
-        Button cheatsBtn = makeSmallBtn("Cheats", 0xFF7B1FA2);
-        LinearLayout.LayoutParams chlp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        chlp.leftMargin = dp(6);
-        cheatsBtn.setOnClickListener(v -> openCheatsMenu());
-        headerRow.addView(cheatsBtn, chlp);
-        card.addView(headerRow);
-
-        fpsCheckBox = new CheckBox(this);
-        fpsCheckBox.setText("  Show FPS Counter");
-        fpsCheckBox.setTextColor(Color.WHITE);
-        fpsCheckBox.setTextSize(13.5f);
-        fpsCheckBox.setChecked(showFps);
-        fpsCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            showFps = checked;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_SHOW_FPS, showFps).apply();
-            updateFpsVisibility();
-        });
-        card.addView(fpsCheckBox);
-
-        card.addView(makeSectionLabel("Vulkan Shader Cache & Async Compiler (Live):"));
-        asyncShadersCheckBox = new CheckBox(this);
-        asyncShadersCheckBox.setText("  Async Shader Compilation (Eliminates combat stutters)");
-        asyncShadersCheckBox.setTextColor(Color.WHITE);
-        asyncShadersCheckBox.setTextSize(13f);
-        asyncShadersCheckBox.setChecked(asyncShaders);
-        asyncShadersCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            asyncShaders = checked;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_ASYNC_SHADERS, asyncShaders).apply();
-            try { nativeSetShaderOptions(asyncShaders); } catch (Throwable ignored) {}
-        });
-        card.addView(asyncShadersCheckBox);
-
-        LinearLayout shCacheRow = new LinearLayout(this);
-        shCacheRow.setOrientation(LinearLayout.HORIZONTAL);
-        shCacheRow.setGravity(Gravity.CENTER_VERTICAL);
-        shaderCacheInfoText = new TextView(this);
-        shaderCacheInfoText.setText("Vulkan Shader Cache: Ready (auto-saved)");
-        shaderCacheInfoText.setTextColor(0xFF81D4FA);
-        shaderCacheInfoText.setTextSize(11.5f);
-        LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        shCacheRow.addView(shaderCacheInfoText, sclp);
-
-        Button clearCacheBtn = makeSmallBtn("Clear Cache", 0xFF6D4C41);
-        clearCacheBtn.setOnClickListener(v -> {
-            try { nativeClearShaderCache(); } catch (Throwable ignored) {}
-            shaderCacheInfoText.setText("Vulkan Shader Cache: Cleared (rebuilds next run)");
-            Toast.makeText(this, "Vulkan shader cache cleared", Toast.LENGTH_SHORT).show();
-        });
-        shCacheRow.addView(clearCacheBtn);
-        LinearLayout.LayoutParams scrlp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        scrlp.topMargin = dp(4);
-        scrlp.bottomMargin = dp(4);
-        card.addView(shCacheRow, scrlp);
-
-        card.addView(makeSectionLabel("Quick Performance Presets:"));
-        LinearLayout preRow = new LinearLayout(this);
-        preRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button preLow = makeSmallBtn("Low-End", 0xFF37474F);
-        Button preBal = makeSmallBtn("Balanced", 0xFF37474F);
-        Button preHigh = makeSmallBtn("High", 0xFF37474F);
-        preLow.setOnClickListener(v -> applyPerformancePreset(0));
-        preBal.setOnClickListener(v -> applyPerformancePreset(1));
-        preHigh.setOnClickListener(v -> applyPerformancePreset(2));
-        LinearLayout.LayoutParams plp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        LinearLayout.LayoutParams plp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        LinearLayout.LayoutParams plp3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        plp2.leftMargin = dp(5);
-        plp3.leftMargin = dp(5);
-        preRow.addView(preLow, plp1);
-        preRow.addView(preBal, plp2);
-        preRow.addView(preHigh, plp3);
-        card.addView(preRow);
-
-        card.addView(makeSectionLabel("Internal Resolution (Restart to apply):"));
-        LinearLayout resRow1 = new LinearLayout(this);
-        resRow1.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout resRow2 = new LinearLayout(this);
-        resRow2.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < RES_VALUES.length; i++) {
-            final int val = RES_VALUES[i];
-            Button b = makeSmallBtn(RES_LABELS[i], 0xFF2B3242);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i % 4 > 0) blp.leftMargin = dp(5);
-            b.setOnClickListener(v -> {
-                resCapH = val;
-                saveAndPushGraphics();
-            });
-            resBtns[i] = b;
-            (i < 4 ? resRow1 : resRow2).addView(b, blp);
-        }
-        card.addView(resRow1);
-        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r2lp.topMargin = dp(5);
-        card.addView(resRow2, r2lp);
-
-        card.addView(makeSectionLabel("Shadow Resolution (Restart to apply):"));
-        LinearLayout shRow = new LinearLayout(this);
-        shRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < SHADOW_VALUES.length; i++) {
-            final int val = SHADOW_VALUES[i];
-            Button b = makeSmallBtn(SHADOW_LABELS[i], 0xFF2B3242);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) blp.leftMargin = dp(5);
-            b.setOnClickListener(v -> {
-                shadowMax = val;
-                saveAndPushGraphics();
-            });
-            shadowBtns[i] = b;
-            shRow.addView(b, blp);
-        }
-        card.addView(shRow);
-
-        card.addView(makeSectionLabel("FPS Limiter (Live):"));
-        LinearLayout fpsRow = new LinearLayout(this);
-        fpsRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < FPS_VALUES.length; i++) {
-            final int val = FPS_VALUES[i];
-            Button b = makeSmallBtn(FPS_LABELS[i], 0xFF2B3242);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) blp.leftMargin = dp(5);
-            b.setOnClickListener(v -> {
-                fpsCap = val;
-                saveAndPushGraphics();
-            });
-            fpsBtns[i] = b;
-            fpsRow.addView(b, blp);
-        }
-        card.addView(fpsRow);
-
-        card.addView(makeSectionLabel("Anisotropic Filtering (Live):"));
-        LinearLayout anisoRow = new LinearLayout(this);
-        anisoRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < ANISO_VALUES.length; i++) {
-            final int val = ANISO_VALUES[i];
-            Button b = makeSmallBtn(ANISO_LABELS[i], 0xFF2B3242);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) blp.leftMargin = dp(5);
-            b.setOnClickListener(v -> {
-                gfxAniso = val;
-                saveAndPushGraphics();
-            });
-            anisoBtns[i] = b;
-            anisoRow.addView(b, blp);
-        }
-        card.addView(anisoRow);
-
-        card.addView(makeSectionLabel("Screen Aspect (Live — Use WIDE 16:9 in DMC4 SE Options):"));
-        LinearLayout scrRow = new LinearLayout(this);
-        scrRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < SCREEN_VALUES.length; i++) {
-            final int val = SCREEN_VALUES[i];
-            Button b = makeSmallBtn(SCREEN_LABELS[i], 0xFF2B3242);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) blp.leftMargin = dp(5);
-            b.setOnClickListener(v -> {
-                screenMode = val;
-                saveAndPushGraphics();
-            });
-            screenBtns[i] = b;
-            scrRow.addView(b, blp);
-        }
-        card.addView(scrRow);
-
-        card.addView(makeSectionLabel("Upscaling Filter (Live):"));
-        LinearLayout upRow = new LinearLayout(this);
-        upRow.setOrientation(LinearLayout.HORIZONTAL);
-        linearBtn = makeSmallBtn("Smooth (Linear)", 0xFF2B3242);
-        nearestBtn = makeSmallBtn("Sharp (Nearest)", 0xFF2B3242);
-        linearBtn.setOnClickListener(v -> { gfxNearest = false; saveAndPushGraphics(); });
-        nearestBtn.setOnClickListener(v -> { gfxNearest = true; saveAndPushGraphics(); });
-        LinearLayout.LayoutParams ulp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        LinearLayout.LayoutParams ulp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        ulp2.leftMargin = dp(6);
-        upRow.addView(linearBtn, ulp1);
-        upRow.addView(nearestBtn, ulp2);
-        card.addView(upRow);
-
-        card.addView(makeSectionLabel("Post-FX Boosters (Live — More FPS):"));
-        fxaaCheckBox = new CheckBox(this);
-        fxaaCheckBox.setText("  Skip Post-AA / FXAA (Big FPS boost)");
-        fxaaCheckBox.setTextColor(Color.WHITE);
-        fxaaCheckBox.setTextSize(13f);
-        fxaaCheckBox.setChecked(skipFxaa);
-        fxaaCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            skipFxaa = checked;
-            saveAndPushGraphics();
-        });
-        card.addView(fxaaCheckBox);
-
-        grainCheckBox = new CheckBox(this);
-        grainCheckBox.setText("  Disable Film Grain / TV Noise");
-        grainCheckBox.setTextColor(Color.WHITE);
-        grainCheckBox.setTextSize(13f);
-        grainCheckBox.setChecked(skipGrain);
-        grainCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            skipGrain = checked;
-            saveAndPushGraphics();
-        });
-        card.addView(grainCheckBox);
-
-        bloomCheckBox = new CheckBox(this);
-        bloomCheckBox.setText("  Disable Bloom Glow");
-        bloomCheckBox.setTextColor(Color.WHITE);
-        bloomCheckBox.setTextSize(13f);
-        bloomCheckBox.setChecked(skipBloom);
-        bloomCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            skipBloom = checked;
-            saveAndPushGraphics();
-        });
-        card.addView(bloomCheckBox);
-
-        shBlurCheckBox = new CheckBox(this);
-        shBlurCheckBox.setText("  Skip Shadow Map Blur (Crisp shadows, big FPS boost)");
-        shBlurCheckBox.setTextColor(Color.WHITE);
-        shBlurCheckBox.setTextSize(13f);
-        shBlurCheckBox.setChecked(skipShadowBlur);
-        shBlurCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            skipShadowBlur = checked;
-            saveAndPushGraphics();
-        });
-        card.addView(shBlurCheckBox);
-
-        halfShCheckBox = new CheckBox(this);
-        halfShCheckBox.setText("  Half-Rate Dynamic Shadows (Update every 2nd frame)");
-        halfShCheckBox.setTextColor(Color.WHITE);
-        halfShCheckBox.setTextSize(13f);
-        halfShCheckBox.setChecked(halfRateShadows);
-        halfShCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            halfRateShadows = checked;
-            saveAndPushGraphics();
-        });
-        card.addView(halfShCheckBox);
-
-        halfTexCheckBox = new CheckBox(this);
-        halfTexCheckBox.setText("  Half-Res 3D Textures (75% less Mali RAM, UI/BGs sharp)");
-        halfTexCheckBox.setTextColor(Color.WHITE);
-        halfTexCheckBox.setTextSize(13f);
-        halfTexCheckBox.setChecked(halfResTex);
-        halfTexCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            halfResTex = checked;
-            saveAndPushGraphics();
-        });
-        card.addView(halfTexCheckBox);
-
-        gfxNoteText = new TextView(this);
-        gfxNoteText.setTextSize(11f);
-        gfxNoteText.setPadding(0, dp(4), 0, dp(4));
-        card.addView(gfxNoteText);
-
-        restartBtn = makeSmallBtn("Apply & Restart App", 0xFFE65100);
-        restartBtn.setOnClickListener(v -> restartApp());
-        restartBtn.setVisibility(View.GONE);
-        LinearLayout.LayoutParams rblp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rblp.topMargin = dp(4);
-        card.addView(restartBtn, rblp);
-        refreshGraphicsUi();
-
-        LinearLayout btnRow = new LinearLayout(this);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        btnRow.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rowLp.topMargin = dp(14);
-
-        Button moveBtn = makeSmallBtn("Controls Menu", 0xFF0277BD);
-        moveBtn.setOnClickListener(v -> openControlsMenu());
-        btnRow.addView(moveBtn);
-
-        Button folderBtn = makeSmallBtn("Folder", 0xFF455A64);
-        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        flp.leftMargin = dp(6);
-        folderBtn.setOnClickListener(v -> {
-            changingFolder = true;
-            closeSettingsMenu();
-            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-            startActivityForResult(i, REQ_TREE);
-        });
-        btnRow.addView(folderBtn, flp);
-
-        Button closeBtn = makeSmallBtn("Close", 0xFF2E7D32);
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clp.leftMargin = dp(6);
-        closeBtn.setOnClickListener(v -> closeSettingsMenu());
-        btnRow.addView(closeBtn, clp);
-
-        card.addView(btnRow, rowLp);
-        scroll.addView(card);
-        settingsBackdrop.addView(scroll, slp);
-        root.addView(settingsBackdrop, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-    }
-
-    private void buildControlsUi(FrameLayout root) {
-        controlsBackdrop = new FrameLayout(this);
-        controlsBackdrop.setBackgroundColor(0x66000000);
-        controlsBackdrop.setVisibility(View.GONE);
-        controlsBackdrop.setClickable(true);
-        controlsBackdrop.setOnClickListener(v -> closeControlsMenu());
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setVerticalScrollBarEnabled(true);
-        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(dp(430), ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.gravity = Gravity.CENTER;
-        slp.topMargin = dp(14);
-        slp.bottomMargin = dp(14);
-
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(18), dp(14), dp(18), dp(14));
-        card.setBackground(roundBg(0xEE141720, 14, 0x664FC3F7, 1));
-        card.setClickable(true);
-
-        TextView title = new TextView(this);
-        title.setText("Controls & DMC4 Action Layout");
-        title.setTextColor(0xFF81D4FA);
-        title.setTextSize(17f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setPadding(0, 0, 0, dp(4));
-        card.addView(title);
-
-        card.addView(makeSectionLabel("Control Style (Separate Saved Layout):"));
-        LinearLayout styleRow = new LinearLayout(this);
-        styleRow.setOrientation(LinearLayout.HORIZONTAL);
-        styleClassicBtn = makeSmallBtn("Classic (Xbox)", 0xFF2B3242);
-        styleModernBtn  = makeSmallBtn("Modern (Action Icons)", 0xFF2B3242);
-        styleClassicBtn.setOnClickListener(v -> setControlStyle(0));
-        styleModernBtn.setOnClickListener(v -> setControlStyle(1));
-        LinearLayout.LayoutParams sLp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        LinearLayout.LayoutParams sLp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
-        sLp2.leftMargin = dp(6);
-        styleRow.addView(styleClassicBtn, sLp1);
-        styleRow.addView(styleModernBtn, sLp2);
-        card.addView(styleRow);
-
-        styleModeNote = new TextView(this);
-        styleModeNote.setTextColor(0xFFB0BEC5);
-        styleModeNote.setTextSize(11f);
-        styleModeNote.setPadding(0, dp(4), 0, dp(4));
-        card.addView(styleModeNote);
-
-        card.addView(makeSectionLabel("Lock-On / Target Method (2-Thumb Helpers):"));
-        LinearLayout aimRow = new LinearLayout(this);
-        aimRow.setOrientation(LinearLayout.HORIZONTAL);
-        aimTradBtn   = makeSmallBtn("Hold Lock", 0xFF2B3242);
-        aimToggleBtn = makeSmallBtn("Toggle Lock", 0xFF2B3242);
-        aimSlideBtn  = makeSmallBtn("Slide Lock->Atk", 0xFF2B3242);
-        aimTradBtn.setOnClickListener(v -> setAimMode(0));
-        aimToggleBtn.setOnClickListener(v -> setAimMode(1));
-        aimSlideBtn.setOnClickListener(v -> setAimMode(2));
-        LinearLayout.LayoutParams aLp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        LinearLayout.LayoutParams aLp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        LinearLayout.LayoutParams aLp3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
-        aLp2.leftMargin = dp(5);
-        aLp3.leftMargin = dp(5);
-        aimRow.addView(aimTradBtn, aLp1);
-        aimRow.addView(aimToggleBtn, aLp2);
-        aimRow.addView(aimSlideBtn, aLp3);
-        card.addView(aimRow);
-
-        aimModeNote = new TextView(this);
-        aimModeNote.setTextColor(0xFFB0BEC5);
-        aimModeNote.setTextSize(11f);
-        aimModeNote.setPadding(0, dp(4), 0, dp(4));
-        card.addView(aimModeNote);
-
-        quickFireCheckBox = new CheckBox(this);
-        quickFireCheckBox.setText("  Show Quick-Fire (FIRE) Combo Button");
-        quickFireCheckBox.setTextColor(Color.WHITE);
-        quickFireCheckBox.setTextSize(13f);
-        quickFireCheckBox.setChecked(showQuickFire);
-        quickFireCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            showQuickFire = checked;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_QUICK_FIRE, showQuickFire).apply();
-            touchView.setAimOptions(aimMode, showQuickFire, qfAimRt, qfBtnX);
-            refreshControlsUi();
-        });
-        card.addView(quickFireCheckBox);
-
-        qfConfigRow = new LinearLayout(this);
-        qfConfigRow.setOrientation(LinearLayout.HORIZONTAL);
-        qfConfigRow.setGravity(Gravity.CENTER_VERTICAL);
-        qfConfigRow.setPadding(dp(8), dp(2), 0, dp(4));
-        TextView qfAimLbl = new TextView(this);
-        qfAimLbl.setText("Aim:");
-        qfAimLbl.setTextColor(0xFFCCCCCC);
-        qfAimLbl.setTextSize(12f);
-        qfConfigRow.addView(qfAimLbl);
-        qfAimRbBtn = makeSmallBtn("RB", 0xFF2B3242);
-        qfAimRtBtn = makeSmallBtn("RT", 0xFF2B3242);
-        qfAimRbBtn.setOnClickListener(v -> {
-            qfAimRt = false;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_QF_AIM_RT, false).apply();
-            touchView.setAimOptions(aimMode, showQuickFire, qfAimRt, qfBtnX);
-            refreshControlsUi();
-        });
-        qfAimRtBtn.setOnClickListener(v -> {
-            qfAimRt = true;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_QF_AIM_RT, true).apply();
-            touchView.setAimOptions(aimMode, showQuickFire, qfAimRt, qfBtnX);
-            refreshControlsUi();
-        });
-        LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        qLp.leftMargin = dp(5);
-        qfConfigRow.addView(qfAimRbBtn, qLp);
-        qfConfigRow.addView(qfAimRtBtn, qLp);
-
-        TextView qfFireLbl = new TextView(this);
-        qfFireLbl.setText("   Shoot:");
-        qfFireLbl.setTextColor(0xFFCCCCCC);
-        qfFireLbl.setTextSize(12f);
-        qfConfigRow.addView(qfFireLbl);
-        qfBtnABtn = makeSmallBtn("A", 0xFF2B3242);
-        qfBtnXBtn = makeSmallBtn("X", 0xFF2B3242);
-        qfBtnABtn.setOnClickListener(v -> {
-            qfBtnX = false;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_QF_BTN_X, false).apply();
-            touchView.setAimOptions(aimMode, showQuickFire, qfAimRt, qfBtnX);
-            refreshControlsUi();
-        });
-        qfBtnXBtn.setOnClickListener(v -> {
-            qfBtnX = true;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_QF_BTN_X, true).apply();
-            touchView.setAimOptions(aimMode, showQuickFire, qfAimRt, qfBtnX);
-            refreshControlsUi();
-        });
-        qfConfigRow.addView(qfBtnABtn, qLp);
-        qfConfigRow.addView(qfBtnXBtn, qLp);
-        card.addView(qfConfigRow);
-
-        card.addView(makeSectionLabel("Left Stick & Input:"));
-        LinearLayout lsRow = new LinearLayout(this);
-        lsRow.setOrientation(LinearLayout.HORIZONTAL);
-        lsFixedBtn = makeSmallBtn("Fixed Left Stick", 0xFF2B3242);
-        lsDynamicBtn = makeSmallBtn("Dynamic Left Stick", 0xFF2B3242);
-        lsFixedBtn.setOnClickListener(v -> {
-            dynamicLs = false;
-            touchView.setDynamicLeftStick(false);
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_DYNAMIC_LS, false).apply();
-            refreshControlsUi();
-        });
-        lsDynamicBtn.setOnClickListener(v -> {
-            dynamicLs = true;
-            touchView.setDynamicLeftStick(true);
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_DYNAMIC_LS, true).apply();
-            refreshControlsUi();
-        });
-        LinearLayout.LayoutParams lslp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        LinearLayout.LayoutParams lslp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lslp2.leftMargin = dp(6);
-        lsRow.addView(lsFixedBtn, lslp1);
-        lsRow.addView(lsDynamicBtn, lslp2);
-        card.addView(lsRow);
-
-        autoHidePadCheckBox = new CheckBox(this);
-        autoHidePadCheckBox.setText("  Auto-Hide Touch on Gamepad");
-        autoHidePadCheckBox.setTextColor(Color.WHITE);
-        autoHidePadCheckBox.setTextSize(13f);
-        autoHidePadCheckBox.setChecked(autoHidePad);
-        autoHidePadCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            autoHidePad = checked;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_AUTO_HIDE_PAD, autoHidePad).apply();
-        });
-        card.addView(autoHidePadCheckBox);
-
-        hapticsCheckBox = new CheckBox(this);
-        hapticsCheckBox.setText("  Touch Button Vibration (Haptics)");
-        hapticsCheckBox.setTextColor(Color.WHITE);
-        hapticsCheckBox.setTextSize(13f);
-        hapticsCheckBox.setChecked(touchHaptics);
-        hapticsCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            touchHaptics = checked;
-            touchView.setHapticsEnabled(touchHaptics);
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_HAPTICS, touchHaptics).apply();
-        });
-        card.addView(hapticsCheckBox);
-
-        opacityLabel = new TextView(this);
-        opacityLabel.setTextColor(0xFFDDDDDD);
-        opacityLabel.setTextSize(13f);
-        opacityLabel.setPadding(0, dp(8), 0, dp(2));
-        card.addView(opacityLabel);
-
-        opacitySeek = new SeekBar(this);
-        opacitySeek.setMax(85); // 15% .. 100%
-        opacitySeek.setProgress(Math.round((ctrlOpacity - 0.15f) * 100f));
-        opacitySeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
-                ctrlOpacity = (15 + progress) / 100f;
-                opacityLabel.setText("Touch Opacity: " + (15 + progress) + "%");
-                touchView.setControlOpacity(ctrlOpacity);
-                if (fromUser) {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putFloat(KEY_OPACITY, ctrlOpacity).apply();
-                }
-            }
-            @Override public void onStartTrackingTouch(SeekBar sb) {}
-            @Override public void onStopTrackingTouch(SeekBar sb) {}
-        });
-        opacityLabel.setText("Touch Opacity: " + Math.round(ctrlOpacity * 100f) + "%");
-        card.addView(opacitySeek);
-
-        scaleLabel = new TextView(this);
-        scaleLabel.setTextColor(0xFFDDDDDD);
-        scaleLabel.setTextSize(13f);
-        scaleLabel.setPadding(0, dp(8), 0, dp(2));
-        card.addView(scaleLabel);
-
-        scaleSeek = new SeekBar(this);
-        scaleSeek.setMax(90); // 60% .. 150%
-        scaleSeek.setProgress(Math.round((ctrlScale - 0.60f) * 100f));
-        scaleSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
-                ctrlScale = (60 + progress) / 100f;
-                scaleLabel.setText("Touch Size: " + (60 + progress) + "%");
-                touchView.setControlScale(ctrlScale);
-                if (fromUser) {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putFloat(KEY_SCALE, ctrlScale).apply();
-                }
-            }
-            @Override public void onStartTrackingTouch(SeekBar sb) {}
-            @Override public void onStopTrackingTouch(SeekBar sb) {}
-        });
-        scaleLabel.setText("Touch Size: " + Math.round(ctrlScale * 100f) + "%");
-        card.addView(scaleSeek);
-
-        LinearLayout btnRow = new LinearLayout(this);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        btnRow.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rowLp.topMargin = dp(12);
-
-        Button moveBtn = makeSmallBtn("Move Controls", 0xFF0277BD);
-        moveBtn.setOnClickListener(v -> {
-            closeControlsMenu();
-            setEditMode(true);
-        });
-        btnRow.addView(moveBtn);
-
-        Button resetBtn = makeSmallBtn("Reset Pad", 0xFF546E7A);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.leftMargin = dp(6);
-        resetBtn.setOnClickListener(v -> resetAllControlSettings());
-        btnRow.addView(resetBtn, rlp);
-
-        Button backBtn = makeSmallBtn("Back", 0xFF3949AB);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.leftMargin = dp(6);
-        backBtn.setOnClickListener(v -> {
-            closeControlsMenu();
-            openSettingsMenu();
-        });
-        btnRow.addView(backBtn, blp);
-
-        Button closeBtn = makeSmallBtn("Close", 0xFF2E7D32);
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clp.leftMargin = dp(6);
-        closeBtn.setOnClickListener(v -> closeControlsMenu());
-        btnRow.addView(closeBtn, clp);
-
-        card.addView(btnRow, rowLp);
-        refreshControlsUi();
-        scroll.addView(card);
-        controlsBackdrop.addView(scroll, slp);
-        root.addView(controlsBackdrop, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-    }
-
-    private void setControlStyle(int style) {
-        controlStyle = style;
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_CTRL_STYLE, controlStyle).apply();
-        touchView.setControlStyle(controlStyle);
-        refreshControlsUi();
-    }
-
-    private void setAimMode(int mode) {
-        aimMode = mode;
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_AIM_MODE, aimMode).apply();
-        touchView.setAimOptions(aimMode, showQuickFire, qfAimRt, qfBtnX);
-        refreshControlsUi();
-    }
-
-    private void refreshControlsUi() {
-        styleToggleBtn(styleClassicBtn, controlStyle == 0);
-        styleToggleBtn(styleModernBtn, controlStyle == 1);
-        if (styleModeNote != null) {
-            if (controlStyle == 0) {
-                styleModeNote.setText("Classic: standard Xbox A/B/X/Y + LB/RB/LT/RT gamepad layout.");
-            } else {
-                styleModeNote.setText("Modern: DMC4 action icons (Sword/ATK, Style/Buster, Jump, Gun, Lock-On, Rev, DT) in an ergonomic right-thumb arc.");
-            }
-        }
-        styleToggleBtn(aimTradBtn, aimMode == 0);
-        styleToggleBtn(aimToggleBtn, aimMode == 1);
-        styleToggleBtn(aimSlideBtn, aimMode == 2);
-        if (aimModeNote != null) {
-            if (aimMode == 0) {
-                aimModeNote.setText("Hold Lock: hold LOCK (RB) while attacking for Stinger/High Time/Dodge.");
-            } else if (aimMode == 1) {
-                aimModeNote.setText("Toggle Lock: tap LOCK (RB) once to stay locked on during Sword/Style/Jump combos. Tap LOCK again to release.");
-            } else {
-                aimModeNote.setText("Slide Lock->Atk: hold LOCK (RB), then slide same thumb onto ATK/GUN/JUMP. Lift to release.");
-            }
-        }
-        if (quickFireCheckBox != null && quickFireCheckBox.isChecked() != showQuickFire) {
-            quickFireCheckBox.setChecked(showQuickFire);
-        }
-        if (qfConfigRow != null) {
-            qfConfigRow.setVisibility(showQuickFire ? View.VISIBLE : View.GONE);
-        }
-        styleToggleBtn(qfAimRbBtn, !qfAimRt);
-        styleToggleBtn(qfAimRtBtn, qfAimRt);
-        styleToggleBtn(qfBtnABtn, !qfBtnX);
-        styleToggleBtn(qfBtnXBtn, qfBtnX);
-        styleToggleBtn(lsFixedBtn, !dynamicLs);
-        styleToggleBtn(lsDynamicBtn, dynamicLs);
-    }
-
-    private void openControlsMenu() {
-        closeSettingsMenu();
-        closeCheatsMenu();
-        touchView.clearInputs();
-        setEditMode(false);
-        refreshControlsUi();
-        if (opacitySeek != null) opacitySeek.setProgress(Math.round((ctrlOpacity - 0.15f) * 100f));
-        if (scaleSeek != null) scaleSeek.setProgress(Math.round((ctrlScale - 0.60f) * 100f));
-        if (controlsBackdrop != null) controlsBackdrop.setVisibility(View.VISIBLE);
-    }
-
-    private void closeControlsMenu() {
-        if (controlsBackdrop != null) controlsBackdrop.setVisibility(View.GONE);
-    }
-
-    private void buildCheatsUi(FrameLayout root) {
-        cheatsBackdrop = new FrameLayout(this);
-        cheatsBackdrop.setBackgroundColor(0x66000000);
-        cheatsBackdrop.setVisibility(View.GONE);
-        cheatsBackdrop.setClickable(true);
-        cheatsBackdrop.setOnClickListener(v -> closeCheatsMenu());
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(false);
-        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
-            dp(390), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
-        slp.topMargin = dp(10);
-        slp.bottomMargin = dp(10);
-
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(18), dp(14), dp(18), dp(14));
-        card.setBackground(roundBg(0xEE181422, 14, 0x88BA68C8, 1));
-        card.setClickable(true);
-
-        TextView title = new TextView(this);
-        title.setText("Cheats (Live)");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(17f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        card.addView(title);
-
-        TextView sub = new TextView(this);
-        sub.setText("Takes effect immediately in-game. Saved automatically.");
-        sub.setTextColor(0xFFAAAAAA);
-        sub.setTextSize(11.5f);
-        sub.setPadding(0, dp(2), 0, dp(10));
-        card.addView(sub);
-
-        doorSkipCheckBox = new CheckBox(this);
-        doorSkipCheckBox.setText("  Door Skip (Skip door & stair animations)");
-        doorSkipCheckBox.setTextColor(Color.WHITE);
-        doorSkipCheckBox.setTextSize(13.5f);
-        doorSkipCheckBox.setChecked(cheatDoorSkip);
-        doorSkipCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            cheatDoorSkip = checked;
-            saveAndPushCheats();
-        });
-        card.addView(doorSkipCheckBox);
-
-        godModeCheckBox = new CheckBox(this);
-        godModeCheckBox.setText("  Infinite Health (God Mode & No Poison)");
-        godModeCheckBox.setTextColor(Color.WHITE);
-        godModeCheckBox.setTextSize(13.5f);
-        godModeCheckBox.setChecked(cheatGodMode);
-        godModeCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            cheatGodMode = checked;
-            saveAndPushCheats();
-        });
-        card.addView(godModeCheckBox);
-
-        infAmmoCheckBox = new CheckBox(this);
-        infAmmoCheckBox.setText("  Infinite Ammo & Defense Items (No Reload)");
-        infAmmoCheckBox.setTextColor(Color.WHITE);
-        infAmmoCheckBox.setTextSize(13.5f);
-        infAmmoCheckBox.setChecked(cheatInfAmmo);
-        infAmmoCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            cheatInfAmmo = checked;
-            saveAndPushCheats();
-        });
-        card.addView(infAmmoCheckBox);
-
-        skipIntroCheckBox = new CheckBox(this);
-        skipIntroCheckBox.setText("  Skip Startup Intros (Boot straight to Title Screen)");
-        skipIntroCheckBox.setTextColor(Color.WHITE);
-        skipIntroCheckBox.setTextSize(13.5f);
-        skipIntroCheckBox.setChecked(cheatSkipIntro);
-        skipIntroCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            cheatSkipIntro = checked;
-            saveAndPushCheats();
-        });
-        card.addView(skipIntroCheckBox);
-
-        infInkCheckBox = new CheckBox(this);
-        infInkCheckBox.setText("  Infinite Ink Ribbons (Free Typewriter Saves)");
-        infInkCheckBox.setTextColor(Color.WHITE);
-        infInkCheckBox.setTextSize(13.5f);
-        infInkCheckBox.setChecked(cheatInfInk);
-        infInkCheckBox.setOnCheckedChangeListener((btn, checked) -> {
-            cheatInfInk = checked;
-            saveAndPushCheats();
-        });
-        card.addView(infInkCheckBox);
-
-        card.addView(makeSectionLabel("Quick Actions (During Gameplay):"));
-        LinearLayout actRow = new LinearLayout(this);
-        actRow.setOrientation(LinearLayout.HORIZONTAL);
-        actRow.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams actRowLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        actRowLp.topMargin = dp(4);
-
-        Button twBtn = makeSmallBtn("Typewriter (Save)", 0xFF6A1B9A);
-        twBtn.setOnClickListener(v -> {
-            closeCheatsMenu();
-            try { nativeTriggerCheatAction(1); } catch (Throwable ignored) {}
-        });
-        LinearLayout.LayoutParams twLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        actRow.addView(twBtn, twLp);
-
-        Button boxBtn = makeSmallBtn("Open Item Box", 0xFF00695C);
-        boxBtn.setOnClickListener(v -> {
-            closeCheatsMenu();
-            try { nativeTriggerCheatAction(2); } catch (Throwable ignored) {}
-        });
-        LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        boxLp.leftMargin = dp(8);
-        actRow.addView(boxBtn, boxLp);
-        card.addView(actRow, actRowLp);
-
-        TextView actNote = new TextView(this);
-        actNote.setText("Use during normal gameplay (not mid-cutscene or door transitions).");
-        actNote.setTextColor(0xFF999999);
-        actNote.setTextSize(10.5f);
-        actNote.setPadding(0, dp(4), 0, 0);
-        card.addView(actNote);
-
-        LinearLayout btnRow = new LinearLayout(this);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        btnRow.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rowLp.topMargin = dp(14);
-
-        Button resetBtn = makeSmallBtn("Disable All", 0xFF546E7A);
-        resetBtn.setOnClickListener(v -> {
-            cheatDoorSkip = false;
-            cheatGodMode = false;
-            cheatInfAmmo = false;
-            cheatSkipIntro = false;
-            cheatInfInk = false;
-            doorSkipCheckBox.setChecked(false);
-            godModeCheckBox.setChecked(false);
-            infAmmoCheckBox.setChecked(false);
-            skipIntroCheckBox.setChecked(false);
-            infInkCheckBox.setChecked(false);
-            saveAndPushCheats();
-        });
-        btnRow.addView(resetBtn);
-
-        Button backBtn = makeSmallBtn("Back to Menu", 0xFF3949AB);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.leftMargin = dp(8);
-        backBtn.setOnClickListener(v -> {
-            closeCheatsMenu();
-            openSettingsMenu();
-        });
-        btnRow.addView(backBtn, blp);
-
-        Button closeBtn = makeSmallBtn("Close", 0xFF2E7D32);
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clp.leftMargin = dp(8);
-        closeBtn.setOnClickListener(v -> closeCheatsMenu());
-        btnRow.addView(closeBtn, clp);
-
-        card.addView(btnRow, rowLp);
-        scroll.addView(card);
-        cheatsBackdrop.addView(scroll, slp);
-        root.addView(cheatsBackdrop, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-    }
-
-    private void pushCheats() {
-        try {
-            nativeSetCheats(cheatDoorSkip, cheatGodMode, cheatInfAmmo, cheatSkipIntro, cheatInfInk);
-        } catch (Throwable ignored) {}
-    }
-
-    private void saveAndPushCheats() {
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putBoolean(KEY_CHEAT_DOOR_SKIP, cheatDoorSkip)
-            .putBoolean(KEY_CHEAT_GOD_MODE, cheatGodMode)
-            .putBoolean(KEY_CHEAT_INF_AMMO, cheatInfAmmo)
-            .putBoolean(KEY_CHEAT_SKIP_INTRO, cheatSkipIntro)
-            .putBoolean(KEY_CHEAT_INF_INK, cheatInfInk)
-            .apply();
-        pushCheats();
-    }
-
-    private void openCheatsMenu() {
-        closeSettingsMenu();
-        closeControlsMenu();
-        touchView.clearInputs();
-        if (doorSkipCheckBox != null) doorSkipCheckBox.setChecked(cheatDoorSkip);
-        if (godModeCheckBox != null) godModeCheckBox.setChecked(cheatGodMode);
-        if (infAmmoCheckBox != null) infAmmoCheckBox.setChecked(cheatInfAmmo);
-        if (skipIntroCheckBox != null) skipIntroCheckBox.setChecked(cheatSkipIntro);
-        if (infInkCheckBox != null) infInkCheckBox.setChecked(cheatInfInk);
-        if (cheatsBackdrop != null) cheatsBackdrop.setVisibility(View.VISIBLE);
-    }
-
-    private void closeCheatsMenu() {
-        if (cheatsBackdrop != null) cheatsBackdrop.setVisibility(View.GONE);
     }
 
     private TextView makeSectionLabel(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
-        tv.setTextColor(0xFFCCCCCC);
-        tv.setTextSize(12.5f);
-        tv.setPadding(0, dp(10), 0, dp(4));
+        tv.setTextColor(0xFF90CAF9);
+        tv.setTextSize(12f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(0, dp(10), 0, dp(5));
         return tv;
     }
 
-    private static boolean inArray(int v, int[] arr) {
-        for (int x : arr) if (x == v) return true;
-        return false;
+    private TextView makeSubNote(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(0xFF9EAAB8);
+        tv.setTextSize(11f);
+        tv.setPadding(0, dp(3), 0, dp(2));
+        return tv;
     }
 
-    private void applyPerformancePreset(int level) {
-        if (level == 0) { // Low-End / Mali / Budget
-            resCapH = 480;
-            shadowMax = 768;
-            fpsCap = 30;
-            gfxAniso = 1;
-            skipFxaa = true;
-            skipGrain = true;
-            skipBloom = true;
-            skipShadowBlur = true;
-            halfRateShadows = true;
-            halfResTex = true;
-        } else if (level == 1) { // Balanced (Default fidelity)
-            resCapH = 720;
-            shadowMax = 1536;
-            fpsCap = 60;
-            gfxAniso = 4;
-            skipFxaa = false;
-            skipGrain = false;
-            skipBloom = false;
-            skipShadowBlur = false;
-            halfRateShadows = false;
-            halfResTex = false;
-        } else { // High
-            resCapH = 1080;
-            shadowMax = 3072;
-            fpsCap = 0;
-            gfxAniso = 8;
-            skipFxaa = false;
-            skipGrain = false;
-            skipBloom = false;
-            skipShadowBlur = false;
-            halfRateShadows = false;
-            halfResTex = false;
+    private CheckBox makeCheckBox(String label, boolean checked) {
+        CheckBox cb = new CheckBox(this);
+        cb.setText("  " + label);
+        cb.setTextColor(0xFFF0F4F8);
+        cb.setTextSize(13f);
+        cb.setChecked(checked);
+        return cb;
+    }
+
+    private void buildUnifiedMenu(FrameLayout root) {
+        menuBackdrop = new FrameLayout(this);
+        menuBackdrop.setBackgroundColor(0x77000000);
+        menuBackdrop.setVisibility(View.GONE);
+        menuBackdrop.setClickable(true);
+        menuBackdrop.setOnClickListener(v -> closeMenu());
+
+        LinearLayout outerCard = new LinearLayout(this);
+        outerCard.setOrientation(LinearLayout.VERTICAL);
+        outerCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        outerCard.setBackground(roundBg(COL_CARD_BG, 14, 0x884FC3F7, 1));
+        outerCard.setClickable(true);
+
+        // ---- Header Row ----
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(0, 0, 0, dp(8));
+
+        TextView brand = new TextView(this);
+        brand.setText("DEVIL MAY CRY 4 SE");
+        brand.setTextColor(Color.WHITE);
+        brand.setTextSize(15.5f);
+        brand.setTypeface(Typeface.DEFAULT_BOLD);
+        header.addView(brand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        menuStatusChip = new TextView(this);
+        menuStatusChip.setText("Vulkan · Ready");
+        menuStatusChip.setTextColor(0xFF81D4FA);
+        menuStatusChip.setTextSize(11.5f);
+        menuStatusChip.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        menuStatusChip.setPadding(dp(8), dp(4), dp(8), dp(4));
+        menuStatusChip.setBackground(roundBg(COL_PANEL_BG, 6, 0x4481D4FA, 1));
+        header.addView(menuStatusChip);
+
+        Button closeX = makeSmallBtn("Close", 0xFF2E7D32);
+        LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        xlp.leftMargin = dp(8);
+        closeX.setOnClickListener(v -> closeMenu());
+        header.addView(closeX, xlp);
+        outerCard.addView(header);
+
+        // ---- 4-Tab Bar ----
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setPadding(0, 0, 0, dp(8));
+        String[] tabNames = new String[] { "Performance", "Visuals & Audio", "Controls", "System" };
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            Button tb = makeSmallBtn(tabNames[i], COL_TAB_OFF);
+            tb.setTextSize(11.5f);
+            tb.setTypeface(Typeface.DEFAULT_BOLD);
+            tb.setOnClickListener(v -> selectTab(idx));
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, i == 1 ? 1.2f : 1f);
+            if (i > 0) tlp.leftMargin = dp(5);
+            tabBtns[i] = tb;
+            tabBar.addView(tb, tlp);
         }
-        saveAndPushGraphics();
+        outerCard.addView(tabBar);
+
+        // Subtle divider
+        View div = new View(this);
+        div.setBackgroundColor(0x33FFFFFF);
+        outerCard.addView(div, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        // ---- Scrollable Tab Content Area ----
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        FrameLayout tabContainer = new FrameLayout(this);
+
+        tabPages[0] = buildPerformanceTab();
+        tabPages[1] = buildVisualsAudioTab();
+        tabPages[2] = buildControlsTab();
+        tabPages[3] = buildSystemTab();
+        for (int i = 0; i < 4; i++) {
+            tabContainer.addView(tabPages[i], new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        scroll.addView(tabContainer);
+
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        scrollLp.topMargin = dp(4);
+        outerCard.addView(scroll, scrollLp);
+
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+            dp(468), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
+        cardLp.topMargin = dp(12);
+        cardLp.bottomMargin = dp(12);
+        menuBackdrop.addView(outerCard, cardLp);
+        root.addView(menuBackdrop, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        selectTab(0);
+        refreshAllMenuUi();
     }
 
-    private void pushGraphicsOptions() {
+    private LinearLayout buildPerformanceTab() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(0, dp(2), 0, dp(8));
+
+        // FPS Limiter (30 / 40 / 45 / 50 / 60 / 120 / Max)
+        page.addView(makeSectionLabel("FPS Limiter (Live · Precision Pacing)"));
+        LinearLayout fpsRow1 = new LinearLayout(this);
+        fpsRow1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout fpsRow2 = new LinearLayout(this);
+        fpsRow2.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < FPS_VALUES.length; i++) {
+            final int val = FPS_VALUES[i];
+            Button b = makeSmallBtn(FPS_LABELS[i], COL_BTN_OFF);
+            b.setTypeface(Typeface.DEFAULT_BOLD);
+            b.setOnClickListener(v -> {
+                fpsCap = val;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_FPS_CAP, fpsCap).apply();
+                applyWindowFlags();
+                pushAllNativeOptions();
+                refreshAllMenuUi();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if ((i < 4 && i > 0) || (i >= 4 && i > 4)) lp.leftMargin = dp(5);
+            fpsBtns[i] = b;
+            (i < 4 ? fpsRow1 : fpsRow2).addView(b, lp);
+        }
+        page.addView(fpsRow1);
+        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r2lp.topMargin = dp(5);
+        page.addView(fpsRow2, r2lp);
+
+        fpsNoteText = makeSubNote("");
+        page.addView(fpsNoteText);
+
+        // Thermal & Battery Profile
+        page.addView(makeSectionLabel("Thermal & Power Profile (Live + Worker Threads on Restart)"));
+        LinearLayout thermRow = new LinearLayout(this);
+        thermRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < THERMAL_LABELS.length; i++) {
+            final int tm = i;
+            Button b = makeSmallBtn(THERMAL_LABELS[i], COL_BTN_OFF);
+            b.setOnClickListener(v -> {
+                thermalMode = tm;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_THERMAL_MODE, thermalMode).apply();
+                pushAllNativeOptions();
+                refreshAllMenuUi();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(5);
+            thermalBtns[i] = b;
+            thermRow.addView(b, lp);
+        }
+        page.addView(thermRow);
+        thermalNoteText = makeSubNote("");
+        page.addView(thermalNoteText);
+
+        // Performance HUD Overlay
+        page.addView(makeSectionLabel("Performance Overlay HUD (Live)"));
+        LinearLayout hudRow = new LinearLayout(this);
+        hudRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < HUD_LABELS.length; i++) {
+            final int m = i;
+            Button b = makeSmallBtn(HUD_LABELS[i], COL_BTN_OFF);
+            b.setOnClickListener(v -> {
+                hudMode = m;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putInt(KEY_HUD_MODE, hudMode)
+                    .putBoolean(KEY_SHOW_FPS_LEGACY, hudMode > 0)
+                    .apply();
+                updateHudLayoutAndVisibility();
+                refreshAllMenuUi();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(5);
+            hudModeBtns[i] = b;
+            hudRow.addView(b, lp);
+        }
+        page.addView(hudRow);
+
+        LinearLayout posRow = new LinearLayout(this);
+        posRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams prlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        prlp.topMargin = dp(5);
+        for (int i = 0; i < HUD_POS_LABELS.length; i++) {
+            final int p = i;
+            Button b = makeSmallBtn(HUD_POS_LABELS[i], COL_BTN_OFF);
+            b.setOnClickListener(v -> {
+                hudPos = p;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_HUD_POS, hudPos).apply();
+                updateHudLayoutAndVisibility();
+                refreshAllMenuUi();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(5);
+            hudPosBtns[i] = b;
+            posRow.addView(b, lp);
+        }
+        page.addView(posRow, prlp);
+
+        // Vulkan Shader Cache & Async Compiler
+        page.addView(makeSectionLabel("Vulkan Shader Pipeline Cache (Live)"));
+        asyncShadersCheckBox = makeCheckBox("Async Shader Compilation (Zero combat stutters)", asyncShaders);
+        asyncShadersCheckBox.setOnCheckedChangeListener((btn, checked) -> {
+            asyncShaders = checked;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_ASYNC_SHADERS, asyncShaders).apply();
+            pushAllNativeOptions();
+        });
+        page.addView(asyncShadersCheckBox);
+
+        shaderHudCheckBox = makeCheckBox("Show Shader Compiler Progress Pill", showShaderHud);
+        shaderHudCheckBox.setOnCheckedChangeListener((btn, checked) -> {
+            showShaderHud = checked;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_SHADER_HUD, showShaderHud).apply();
+            if (!showShaderHud && shaderHudPanel != null) shaderHudPanel.setVisibility(View.GONE);
+        });
+        page.addView(shaderHudCheckBox);
+
+        LinearLayout shBox = new LinearLayout(this);
+        shBox.setOrientation(LinearLayout.HORIZONTAL);
+        shBox.setGravity(Gravity.CENTER_VERTICAL);
+        shBox.setPadding(dp(10), dp(8), dp(10), dp(8));
+        shBox.setBackground(roundBg(COL_PANEL_BG, 8, 0x33FFFFFF, 1));
+        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sblp.topMargin = dp(4);
+
+        shaderCacheInfoText = new TextView(this);
+        shaderCacheInfoText.setText("Cache: Ready (auto-saved)");
+        shaderCacheInfoText.setTextColor(0xFF81D4FA);
+        shaderCacheInfoText.setTextSize(11.5f);
+        shBox.addView(shaderCacheInfoText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button saveShBtn = makeSmallBtn("Save Now", 0xFF00695C);
+        saveShBtn.setOnClickListener(v -> {
+            try { nativeSaveShaderCache(); } catch (Throwable ignored) {}
+            Toast.makeText(this, "Saving Vulkan pipeline cache...", Toast.LENGTH_SHORT).show();
+        });
+        shBox.addView(saveShBtn);
+
+        Button clearShBtn = makeSmallBtn("Clear", 0xFF6D4C41);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = dp(6);
+        clearShBtn.setOnClickListener(v -> {
+            try { nativeClearShaderCache(); } catch (Throwable ignored) {}
+            shaderCacheInfoText.setText("Cache: Cleared (rebuilds on next run)");
+            Toast.makeText(this, "Vulkan shader cache cleared", Toast.LENGTH_SHORT).show();
+        });
+        shBox.addView(clearShBtn, clp);
+        page.addView(shBox, sblp);
+
+        return page;
+    }
+
+    private LinearLayout buildVisualsAudioTab() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(0, dp(2), 0, dp(8));
+
+        // Anisotropic Filtering
+        page.addView(makeSectionLabel("Anisotropic Texture Filtering (New Samplers / Restart)"));
+        LinearLayout anisoRow = new LinearLayout(this);
+        anisoRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < ANISO_VALUES.length; i++) {
+            final int val = ANISO_VALUES[i];
+            Button b = makeSmallBtn(ANISO_LABELS[i], COL_BTN_OFF);
+            b.setOnClickListener(v -> {
+                gfxAniso = val;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_ANISO, gfxAniso).apply();
+                pushAllNativeOptions();
+                refreshAllMenuUi();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(5);
+            anisoBtns[i] = b;
+            anisoRow.addView(b, lp);
+        }
+        page.addView(anisoRow);
+
+        // Mipmap LOD Bias
+        page.addView(makeSectionLabel("Texture Sharpness / Mip LOD Bias (New Samplers / Restart)"));
+        LinearLayout mipRow = new LinearLayout(this);
+        mipRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < MIP_VALUES.length; i++) {
+            final int val = MIP_VALUES[i];
+            Button b = makeSmallBtn(MIP_LABELS[i], COL_BTN_OFF);
+            b.setOnClickListener(v -> {
+                gfxMipBias = val;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_MIP_BIAS, gfxMipBias).apply();
+                pushAllNativeOptions();
+                refreshAllMenuUi();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(5);
+            mipBtns[i] = b;
+            mipRow.addView(b, lp);
+        }
+        page.addView(mipRow);
+        page.addView(makeSubNote("Sharp (-0.5) adds crisp detail; Fast (+1.0) reduces texture bandwidth."));
+
+        // Master Audio Volume (Live)
+        page.addView(makeSectionLabel("Master Audio Volume (Live · XAudio2)"));
+        LinearLayout volHeader = new LinearLayout(this);
+        volHeader.setOrientation(LinearLayout.HORIZONTAL);
+        volHeader.setGravity(Gravity.CENTER_VERTICAL);
+        audioVolLabel = new TextView(this);
+        audioVolLabel.setTextColor(0xFFDDDDDD);
+        audioVolLabel.setTextSize(12.5f);
+        volHeader.addView(audioVolLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button muteBtn = makeSmallBtn("Mute", COL_BTN_OFF);
+        muteBtn.setOnClickListener(v -> setAudioVolumePct(0));
+        volHeader.addView(muteBtn);
+
+        Button normBtn = makeSmallBtn("100%", COL_BTN_OFF);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.leftMargin = dp(5);
+        normBtn.setOnClickListener(v -> setAudioVolumePct(100));
+        volHeader.addView(normBtn, nlp);
+        page.addView(volHeader);
+
+        audioVolSeek = new SeekBar(this);
+        audioVolSeek.setMax(150);
+        audioVolSeek.setProgress(audioVolPct);
+        audioVolSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                if (fromUser) setAudioVolumePct(p);
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        page.addView(audioVolSeek);
+
+        // Screen Brightness Override (Live)
+        page.addView(makeSectionLabel("Screen Brightness Override (Live)"));
+        LinearLayout brHeader = new LinearLayout(this);
+        brHeader.setOrientation(LinearLayout.HORIZONTAL);
+        brHeader.setGravity(Gravity.CENTER_VERTICAL);
+        brightLabel = new TextView(this);
+        brightLabel.setTextColor(0xFFDDDDDD);
+        brightLabel.setTextSize(12.5f);
+        brHeader.addView(brightLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        brightAutoBtn = makeSmallBtn("Auto (System)", COL_BTN_OFF);
+        brightAutoBtn.setOnClickListener(v -> {
+            brightPct = -1;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_BRIGHTNESS, -1).apply();
+            applyWindowFlags();
+            refreshAllMenuUi();
+        });
+        brHeader.addView(brightAutoBtn);
+        page.addView(brHeader);
+
+        brightSeek = new SeekBar(this);
+        brightSeek.setMax(85); // 15% .. 100%
+        brightSeek.setProgress(brightPct < 0 ? 55 : Math.max(0, brightPct - 15));
+        brightSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                if (fromUser) {
+                    brightPct = 15 + p;
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_BRIGHTNESS, brightPct).apply();
+                    applyWindowFlags();
+                    refreshAllMenuUi();
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        page.addView(brightSeek);
+
+        keepAwakeCheckBox = makeCheckBox("Keep Screen Awake While Playing", keepAwake);
+        keepAwakeCheckBox.setOnCheckedChangeListener((btn, checked) -> {
+            keepAwake = checked;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_KEEP_AWAKE, keepAwake).apply();
+            applyWindowFlags();
+        });
+        page.addView(keepAwakeCheckBox);
+
+        TextView tip = new TextView(this);
+        tip.setText("Tip: Resolution (up to 1080p), MSAA, Shadow Quality, Texture Quality & Turbo Mode are configured directly in DMC4 SE's in-game PC Settings.");
+        tip.setTextColor(0xFF81D4FA);
+        tip.setTextSize(11f);
+        tip.setPadding(dp(10), dp(8), dp(10), dp(8));
+        tip.setBackground(roundBg(COL_PANEL_BG, 8, 0x3381D4FA, 1));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = dp(8);
+        page.addView(tip, tlp);
+
+        return page;
+    }
+
+    private void setAudioVolumePct(int pct) {
+        audioVolPct = Math.max(0, Math.min(150, pct));
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_AUDIO_VOL, audioVolPct).apply();
+        if (audioVolSeek != null && audioVolSeek.getProgress() != audioVolPct) audioVolSeek.setProgress(audioVolPct);
+        pushAllNativeOptions();
+        refreshAllMenuUi();
+    }
+
+    private LinearLayout buildControlsTab() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(0, dp(2), 0, dp(8));
+
+        // Control Style
+        page.addView(makeSectionLabel("Control Style (Separate Saved Layouts)"));
+        LinearLayout styleRow = new LinearLayout(this);
+        styleRow.setOrientation(LinearLayout.HORIZONTAL);
+        styleClassicBtn = makeSmallBtn("Classic (Xbox)", COL_BTN_OFF);
+        styleModernBtn  = makeSmallBtn("Modern (Action Icons)", COL_BTN_OFF);
+        styleClassicBtn.setOnClickListener(v -> {
+            controlStyle = 0;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_CTRL_STYLE, 0).apply();
+            touchView.setControlStyle(0);
+            refreshAllMenuUi();
+        });
+        styleModernBtn.setOnClickListener(v -> {
+            controlStyle = 1;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_CTRL_STYLE, 1).apply();
+            touchView.setControlStyle(1);
+            refreshAllMenuUi();
+        });
+        LinearLayout.LayoutParams s1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams s2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
+        s2.leftMargin = dp(6);
+        styleRow.addView(styleClassicBtn, s1);
+        styleRow.addView(styleModernBtn, s2);
+        page.addView(styleRow);
+        styleModeNote = makeSubNote("");
+        page.addView(styleModeNote);
+
+        // Lock-On Method
+        page.addView(makeSectionLabel("Lock-On / Target Method (2-Thumb Combat)"));
+        LinearLayout aimRow = new LinearLayout(this);
+        aimRow.setOrientation(LinearLayout.HORIZONTAL);
+        aimTradBtn   = makeSmallBtn("Hold Lock", COL_BTN_OFF);
+        aimToggleBtn = makeSmallBtn("Toggle Lock", COL_BTN_OFF);
+        aimSlideBtn  = makeSmallBtn("Slide Lock->Atk", COL_BTN_OFF);
+        aimTradBtn.setOnClickListener(v -> setAimMode(0));
+        aimToggleBtn.setOnClickListener(v -> setAimMode(1));
+        aimSlideBtn.setOnClickListener(v -> setAimMode(2));
+        LinearLayout.LayoutParams a1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams a2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams a3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
+        a2.leftMargin = dp(5);
+        a3.leftMargin = dp(5);
+        aimRow.addView(aimTradBtn, a1);
+        aimRow.addView(aimToggleBtn, a2);
+        aimRow.addView(aimSlideBtn, a3);
+        page.addView(aimRow);
+        aimModeNote = makeSubNote("");
+        page.addView(aimModeNote);
+
+        // DMC4 Quick-Combo Button
+        quickComboCheckBox = makeCheckBox("Show DMC4 Quick-Combo Button", showQuickCombo);
+        quickComboCheckBox.setOnCheckedChangeListener((btn, checked) -> {
+            showQuickCombo = checked;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_QUICK_FIRE, showQuickCombo).apply();
+            touchView.setCombatOptions(aimMode, showQuickCombo, comboAction);
+            refreshAllMenuUi();
+        });
+        page.addView(quickComboCheckBox);
+
+        comboRow = new LinearLayout(this);
+        comboRow.setOrientation(LinearLayout.HORIZONTAL);
+        comboRow.setPadding(0, dp(2), 0, dp(4));
+        for (int i = 0; i < COMBO_LABELS.length; i++) {
+            final int act = i;
+            Button b = makeSmallBtn(COMBO_LABELS[i], COL_BTN_OFF);
+            b.setOnClickListener(v -> {
+                comboAction = act;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_COMBO_ACTION, comboAction).apply();
+                touchView.setCombatOptions(aimMode, showQuickCombo, comboAction);
+                refreshAllMenuUi();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(5);
+            comboBtns[i] = b;
+            comboRow.addView(b, lp);
+        }
+        page.addView(comboRow);
+
+        // Stick & Camera Tuning
+        page.addView(makeSectionLabel("Sticks & Camera (Touch + Physical Gamepad)"));
+        LinearLayout lsRow = new LinearLayout(this);
+        lsRow.setOrientation(LinearLayout.HORIZONTAL);
+        lsFixedBtn = makeSmallBtn("Fixed Left Stick", COL_BTN_OFF);
+        lsDynamicBtn = makeSmallBtn("Dynamic Left Stick", COL_BTN_OFF);
+        lsFixedBtn.setOnClickListener(v -> {
+            dynamicLs = false;
+            touchView.setDynamicLeftStick(false);
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_DYNAMIC_LS, false).apply();
+            refreshAllMenuUi();
+        });
+        lsDynamicBtn.setOnClickListener(v -> {
+            dynamicLs = true;
+            touchView.setDynamicLeftStick(true);
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_DYNAMIC_LS, true).apply();
+            refreshAllMenuUi();
+        });
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        l2.leftMargin = dp(6);
+        lsRow.addView(lsFixedBtn, l1);
+        lsRow.addView(lsDynamicBtn, l2);
+        page.addView(lsRow);
+
+        // Right Camera Control Mode (Right Stick vs Screen Drag replacing RS vs Both)
+        page.addView(makeSectionLabel("Right Camera Control (Touch)"));
+        LinearLayout camModeRow = new LinearLayout(this);
+        camModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < CAM_MODE_LABELS.length; i++) {
+            final int cm = i;
+            Button b = makeSmallBtn(CAM_MODE_LABELS[i], COL_BTN_OFF);
+            b.setOnClickListener(v -> {
+                camMode = cm;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putInt(KEY_CAM_MODE, camMode)
+                    .putBoolean(KEY_TOUCH_DRAG_CAM, camMode > 0)
+                    .apply();
+                touchView.setCameraTuning(camMode, camSensPct / 100f, dragSensPct / 100f, invertCamY, deadzonePct / 100f);
+                refreshAllMenuUi();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, i == 1 ? 1.25f : 1f);
+            if (i > 0) lp.leftMargin = dp(5);
+            camModeBtns[i] = b;
+            camModeRow.addView(b, lp);
+        }
+        page.addView(camModeRow);
+        camModeNote = makeSubNote("");
+        page.addView(camModeNote);
+
+        dragSensLabel = new TextView(this);
+        dragSensLabel.setTextColor(0xFFDDDDDD);
+        dragSensLabel.setTextSize(12.5f);
+        dragSensLabel.setPadding(0, dp(6), 0, dp(2));
+        page.addView(dragSensLabel);
+
+        dragSensSeek = new SeekBar(this);
+        dragSensSeek.setMax(450); // 50% .. 500%
+        dragSensSeek.setProgress(dragSensPct - 50);
+        dragSensSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                dragSensPct = 50 + p;
+                dragSensLabel.setText("Right Screen-Drag Speed: " + dragSensPct + "%");
+                touchView.setCameraTuning(camMode, camSensPct / 100f, dragSensPct / 100f, invertCamY, deadzonePct / 100f);
+                if (fromUser) {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_DRAG_SENS, dragSensPct).apply();
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        page.addView(dragSensSeek);
+
+        invertCamYCheckBox = makeCheckBox("Invert Camera Y-Axis", invertCamY);
+        invertCamYCheckBox.setOnCheckedChangeListener((btn, checked) -> {
+            invertCamY = checked;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_INVERT_CAM_Y, invertCamY).apply();
+            touchView.setCameraTuning(camMode, camSensPct / 100f, dragSensPct / 100f, invertCamY, deadzonePct / 100f);
+            pushAllNativeOptions();
+        });
+        page.addView(invertCamYCheckBox);
+
+        camSensLabel = new TextView(this);
+        camSensLabel.setTextColor(0xFFDDDDDD);
+        camSensLabel.setTextSize(12.5f);
+        camSensLabel.setPadding(0, dp(4), 0, dp(2));
+        page.addView(camSensLabel);
+
+        camSensSeek = new SeekBar(this);
+        camSensSeek.setMax(250); // 50% .. 300%
+        camSensSeek.setProgress(camSensPct - 50);
+        camSensSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                camSensPct = 50 + p;
+                camSensLabel.setText("Camera Sensitivity: " + camSensPct + "%");
+                touchView.setCameraTuning(camMode, camSensPct / 100f, dragSensPct / 100f, invertCamY, deadzonePct / 100f);
+                if (fromUser) {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_CAM_SENS, camSensPct).apply();
+                    pushAllNativeOptions();
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        page.addView(camSensSeek);
+
+        deadzoneLabel = new TextView(this);
+        deadzoneLabel.setTextColor(0xFFDDDDDD);
+        deadzoneLabel.setTextSize(12.5f);
+        deadzoneLabel.setPadding(0, dp(4), 0, dp(2));
+        page.addView(deadzoneLabel);
+
+        deadzoneSeek = new SeekBar(this);
+        deadzoneSeek.setMax(25); // 0% .. 25%
+        deadzoneSeek.setProgress(deadzonePct);
+        deadzoneSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                deadzonePct = p;
+                deadzoneLabel.setText("Stick Deadzone: " + deadzonePct + "%");
+                touchView.setCameraTuning(camMode, camSensPct / 100f, dragSensPct / 100f, invertCamY, deadzonePct / 100f);
+                if (fromUser) {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_DEADZONE, deadzonePct).apply();
+                    pushAllNativeOptions();
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        page.addView(deadzoneSeek);
+
+        // Touch Overlay Appearance
+        page.addView(makeSectionLabel("Touch Overlay Appearance"));
+        autoHidePadCheckBox = makeCheckBox("Auto-Hide Touch Overlay on Physical Gamepad", autoHidePad);
+        autoHidePadCheckBox.setOnCheckedChangeListener((btn, checked) -> {
+            autoHidePad = checked;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_AUTO_HIDE_PAD, autoHidePad).apply();
+        });
+        page.addView(autoHidePadCheckBox);
+
+        hapticsCheckBox = makeCheckBox("Touch Button Vibration (Haptics)", touchHaptics);
+        hapticsCheckBox.setOnCheckedChangeListener((btn, checked) -> {
+            touchHaptics = checked;
+            touchView.setHapticsEnabled(touchHaptics);
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_HAPTICS, touchHaptics).apply();
+        });
+        page.addView(hapticsCheckBox);
+
+        opacityLabel = new TextView(this);
+        opacityLabel.setTextColor(0xFFDDDDDD);
+        opacityLabel.setTextSize(12.5f);
+        opacityLabel.setPadding(0, dp(4), 0, dp(2));
+        page.addView(opacityLabel);
+
+        opacitySeek = new SeekBar(this);
+        opacitySeek.setMax(85); // 15% .. 100%
+        opacitySeek.setProgress(Math.round((ctrlOpacity - 0.15f) * 100f));
+        opacitySeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                ctrlOpacity = (15 + p) / 100f;
+                opacityLabel.setText("Touch Opacity: " + (15 + p) + "%");
+                touchView.setControlOpacity(ctrlOpacity);
+                if (fromUser) getSharedPreferences(PREFS, MODE_PRIVATE).edit().putFloat(KEY_OPACITY, ctrlOpacity).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        page.addView(opacitySeek);
+
+        scaleLabel = new TextView(this);
+        scaleLabel.setTextColor(0xFFDDDDDD);
+        scaleLabel.setTextSize(12.5f);
+        scaleLabel.setPadding(0, dp(4), 0, dp(2));
+        page.addView(scaleLabel);
+
+        scaleSeek = new SeekBar(this);
+        scaleSeek.setMax(90); // 60% .. 150%
+        scaleSeek.setProgress(Math.round((ctrlScale - 0.60f) * 100f));
+        scaleSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                ctrlScale = (60 + p) / 100f;
+                scaleLabel.setText("Touch Button Size: " + (60 + p) + "%");
+                touchView.setControlScale(ctrlScale);
+                if (fromUser) getSharedPreferences(PREFS, MODE_PRIVATE).edit().putFloat(KEY_SCALE, ctrlScale).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        page.addView(scaleSeek);
+
+        // Move / Reset Row
+        LinearLayout actRow = new LinearLayout(this);
+        actRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams arlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        arlp.topMargin = dp(10);
+
+        Button moveBtn = makeSmallBtn("Move Controls (Drag)", COL_BTN_ON);
+        moveBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        moveBtn.setOnClickListener(v -> {
+            closeMenu();
+            setEditMode(true);
+        });
+        actRow.addView(moveBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
+
+        Button resetBtn = makeSmallBtn("Reset Current Layout", 0xFF455A64);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rlp.leftMargin = dp(8);
+        resetBtn.setOnClickListener(v -> resetCurrentControlLayout());
+        actRow.addView(resetBtn, rlp);
+        page.addView(actRow, arlp);
+
+        return page;
+    }
+
+    private LinearLayout buildSystemTab() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(0, dp(2), 0, dp(8));
+
+        page.addView(makeSectionLabel("Runtime & Diagnostics"));
+        sysInfoText = new TextView(this);
+        sysInfoText.setTextColor(0xFFDDE7F0);
+        sysInfoText.setTextSize(11.5f);
+        sysInfoText.setTypeface(Typeface.MONOSPACE);
+        sysInfoText.setPadding(dp(10), dp(10), dp(10), dp(10));
+        sysInfoText.setBackground(roundBg(COL_PANEL_BG, 8, 0x33FFFFFF, 1));
+        page.addView(sysInfoText);
+
+        page.addView(makeSectionLabel("Custom Vulkan Driver (Turnip / AdrenoTools .zip)"));
+        LinearLayout drvCard = new LinearLayout(this);
+        drvCard.setOrientation(LinearLayout.VERTICAL);
+        drvCard.setPadding(dp(10), dp(8), dp(10), dp(8));
+        drvCard.setBackground(roundBg(COL_PANEL_BG, 8, 0x3381D4FA, 1));
+
+        sysDriverInfoText = new TextView(this);
+        sysDriverInfoText.setTextColor(0xFF81D4FA);
+        sysDriverInfoText.setTextSize(12f);
+        sysDriverInfoText.setTypeface(Typeface.DEFAULT_BOLD);
+        sysDriverInfoText.setPadding(0, 0, 0, dp(6));
+        drvCard.addView(sysDriverInfoText);
+
+        LinearLayout drvBtnRow = new LinearLayout(this);
+        drvBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button importDrvBtn = makeSmallBtn("Import Driver .zip", COL_BTN_ON);
+        importDrvBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        importDrvBtn.setOnClickListener(v -> openDriverPicker());
+        drvBtnRow.addView(importDrvBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+
+        sysDriverResetBtn = makeSmallBtn("Use System Driver", 0xFF455A64);
+        LinearLayout.LayoutParams drlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        drlp.leftMargin = dp(8);
+        sysDriverResetBtn.setOnClickListener(v -> resetCustomDriver());
+        drvBtnRow.addView(sysDriverResetBtn, drlp);
+        drvCard.addView(drvBtnRow);
+
+        drvCard.addView(makeSubNote("Load Mesa Turnip or Qualcomm AdrenoTools .zip (Snapdragon). Restart app to apply."));
+        page.addView(drvCard);
+
+        page.addView(makeSectionLabel("Game Folder & Session"));
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button folderBtn = makeSmallBtn("Change Game Folder", 0xFF37474F);
+        folderBtn.setOnClickListener(v -> {
+            changingFolder = true;
+            closeMenu();
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            startActivityForResult(i, REQ_TREE);
+        });
+        row1.addView(folderBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button saveBtn = makeSmallBtn("Save Shader Cache", 0xFF00695C);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        slp.leftMargin = dp(8);
+        saveBtn.setOnClickListener(v -> {
+            try { nativeSaveShaderCache(); } catch (Throwable ignored) {}
+            Toast.makeText(this, "Shader cache saved to disk", Toast.LENGTH_SHORT).show();
+        });
+        row1.addView(saveBtn, slp);
+        page.addView(row1);
+
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r2lp.topMargin = dp(8);
+
+        Button restartBtn = makeSmallBtn("Restart App", 0xFFE65100);
+        restartBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        restartBtn.setOnClickListener(v -> {
+            try { nativeSaveShaderCache(); } catch (Throwable ignored) {}
+            restartApp();
+        });
+        row2.addView(restartBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button exitBtn = makeSmallBtn("Exit Game", COL_CRIMSON);
+        exitBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        elp.leftMargin = dp(8);
+        exitBtn.setOnClickListener(v -> {
+            try { nativeSaveShaderCache(); } catch (Throwable ignored) {}
+            finishAffinity();
+            System.exit(0);
+        });
+        row2.addView(exitBtn, elp);
+        page.addView(row2, r2lp);
+
+        page.addView(makeSubNote("Perf logs are automatically saved to <game_folder>/dmc4.log."));
+        return page;
+    }
+
+    private void updateSystemInfo(float[] snap) {
+        if (sysInfoText == null) return;
+        String dir = getSavedDir();
+        if (dir.isEmpty()) dir = "(not set)";
+        String resStr = "Initializing...";
+        String perfStr = "--";
+        String shStr = "--";
+        if (snap != null && snap.length >= 12) {
+            int bbw = Math.round(snap[5]), bbh = Math.round(snap[6]);
+            if (bbw > 0 && bbh > 0) resStr = bbw + " x " + bbh;
+            perfStr = String.format(Locale.US, "%.1f FPS (%.1fms · %d draws)", snap[0], snap[1], Math.round(snap[7]));
+            float kb = snap[11];
+            shStr = (kb >= 1024f)
+                ? String.format(Locale.US, "%d pipelines (%.1f MB)", Math.round(snap[10]), kb / 1024f)
+                : String.format(Locale.US, "%d pipelines (%.0f KB)", Math.round(snap[10]), kb);
+        }
+        if (cachedGpuInfo.isEmpty() || cachedGpuInfo.startsWith("Probing")) {
+            try {
+                String g = nativeGetGpuInfo();
+                if (g != null && !g.isEmpty()) cachedGpuInfo = g;
+            } catch (Throwable ignored) {}
+        }
+        float tC = getBatteryTempC();
+        String tempStr = tC > 0f ? String.format(Locale.US, "%.1f°C", tC) : "--";
+        String drvRuntime = "System Driver";
         try {
-            nativeSetGraphicsOptions(resCapH, shadowMax, fpsCap,
-                screenMode, gfxNearest, gfxAniso,
-                skipFxaa, skipGrain, skipBloom,
-                skipShadowBlur, halfRateShadows, halfResTex);
-            nativeSetShaderOptions(asyncShaders);
+            String ds = nativeGetVulkanDriverStatus();
+            if (ds != null && !ds.isEmpty()) drvRuntime = ds;
+        } catch (Throwable ignored) {}
+        sysInfoText.setText(
+            "Backend : ARM64 Recomp · DXVK 3.1.1 (Vulkan)\n" +
+            "Driver  : " + drvRuntime + "\n" +
+            "GPU     : " + (cachedGpuInfo.isEmpty() ? "Initializing..." : cachedGpuInfo) + "\n" +
+            "Thermal : " + THERMAL_LABELS[thermalMode] + " · Battery " + tempStr + "\n" +
+            "Output  : " + resStr + "\n" +
+            "Perf    : " + perfStr + "\n" +
+            "Shaders : " + shStr + "\n" +
+            "Folder  : " + dir
+        );
+        refreshDriverLabels();
+    }
+
+    private void refreshDriverLabels() {
+        boolean hasCustom = customDrvDir != null && !customDrvDir.isEmpty()
+            && customDrvLib != null && !customDrvLib.isEmpty();
+        String selectedLabel = hasCustom
+            ? ("Custom: " + (customDrvName.isEmpty() ? customDrvLib : customDrvName))
+            : "System Default Vulkan Driver";
+        if (driverRestartPending && launched) {
+            selectedLabel += " (Restart App to apply)";
+        }
+        if (sysDriverInfoText != null) {
+            sysDriverInfoText.setText("Selected: " + selectedLabel);
+            sysDriverInfoText.setTextColor(driverRestartPending ? 0xFFFFD54F : (hasCustom ? 0xFF66EE77 : 0xFF81D4FA));
+        }
+        if (sysDriverResetBtn != null) {
+            sysDriverResetBtn.setVisibility(hasCustom ? View.VISIBLE : View.GONE);
+        }
+        if (setupDriverText != null) {
+            setupDriverText.setText("Vulkan Driver: " + selectedLabel);
+        }
+        if (setupDriverResetBtn != null) {
+            setupDriverResetBtn.setVisibility(hasCustom ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void openDriverPicker() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/zip", "application/x-zip-compressed", "application/octet-stream" });
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(i, REQ_DRIVER_ZIP);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not open file picker: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void clearVkPipelineCacheFile() {
+        String dir = getSavedDir();
+        if (dir == null || dir.isEmpty()) return;
+        try {
+            File f = new File(new File(dir, "dxvk"), "vk_pipeline_cache.bin");
+            if (f.isFile()) f.delete();
         } catch (Throwable ignored) {}
     }
 
-    private void saveAndPushGraphics() {
+    private static void deleteChildren(File dir) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            if (k.isDirectory()) deleteChildren(k);
+            k.delete();
+        }
+    }
+
+    private void resetCustomDriver() {
+        customDrvDir = "";
+        customDrvLib = "";
+        customDrvName = "";
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putInt(KEY_RES_CAP, resCapH)
-            .putInt(KEY_SHADOW_MAX, shadowMax)
-            .putInt(KEY_FPS_CAP, fpsCap)
-            .putInt(KEY_SCREEN_MODE, screenMode)
-            .putBoolean(KEY_NEAREST, gfxNearest)
-            .putInt(KEY_ANISO, gfxAniso)
-            .putBoolean(KEY_SKIP_FXAA, skipFxaa)
-            .putBoolean(KEY_SKIP_GRAIN, skipGrain)
-            .putBoolean(KEY_SKIP_BLOOM, skipBloom)
-            .putBoolean(KEY_SKIP_SH_BLUR, skipShadowBlur)
-            .putBoolean(KEY_HALF_SH, halfRateShadows)
-            .putBoolean(KEY_HALF_TEX, halfResTex)
+            .remove(KEY_DRV_DIR)
+            .remove(KEY_DRV_LIB)
+            .remove(KEY_DRV_NAME)
             .apply();
-        pushGraphicsOptions();
-        refreshGraphicsUi();
+        deleteChildren(new File(getFilesDir(), "custom_driver"));
+        clearVkPipelineCacheFile();
+        pushCustomDriverConfig();
+        driverRestartPending = launched;
+        refreshDriverLabels();
+        Toast.makeText(this, launched
+            ? "Reset to System Vulkan Driver — tap Restart App to apply"
+            : "Reset to System Vulkan Driver", Toast.LENGTH_LONG).show();
+    }
+
+    private void importCustomDriverZip(Uri uri) {
+        Toast.makeText(this, "Importing Vulkan driver .zip...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            File stageDir = new File(getFilesDir(), "custom_driver_stage");
+            File finalDir = new File(getFilesDir(), "custom_driver");
+            try {
+                if (stageDir.exists()) deleteChildren(stageDir);
+                else stageDir.mkdirs();
+
+                String metaJsonStr = null;
+                String fallbackSo = null;
+                String preferredSo = null;
+                int soCount = 0;
+
+                try (InputStream raw = getContentResolver().openInputStream(uri);
+                     ZipInputStream zis = new ZipInputStream(raw)) {
+                    byte[] buf = new byte[32768];
+                    ZipEntry ze;
+                    while ((ze = zis.getNextEntry()) != null) {
+                        if (ze.isDirectory()) { zis.closeEntry(); continue; }
+                        String ename = ze.getName();
+                        if (ename == null || ename.contains("__MACOSX")) { zis.closeEntry(); continue; }
+                        int sl = Math.max(ename.lastIndexOf('/'), ename.lastIndexOf('\\'));
+                        String base = (sl >= 0) ? ename.substring(sl + 1) : ename;
+                        if (base.isEmpty() || base.equals(".") || base.equals("..")) { zis.closeEntry(); continue; }
+
+                        if (base.equalsIgnoreCase("meta.json")) {
+                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                            int n;
+                            while ((n = zis.read(buf)) > 0) baos.write(buf, 0, n);
+                            metaJsonStr = baos.toString("UTF-8");
+                        } else if (base.toLowerCase(Locale.US).endsWith(".so")) {
+                            File outFile = new File(stageDir, base);
+                            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                                int n;
+                                while ((n = zis.read(buf)) > 0) fos.write(buf, 0, n);
+                            }
+                            outFile.setReadable(true, false);
+                            outFile.setExecutable(true, false);
+                            soCount++;
+                            if (fallbackSo == null) fallbackSo = base;
+                            String low = base.toLowerCase(Locale.US);
+                            if (preferredSo == null && (low.startsWith("vulkan.") || low.contains("vulkan") || low.contains("freedreno") || low.contains("turnip"))) {
+                                preferredSo = base;
+                            }
+                        }
+                        zis.closeEntry();
+                    }
+                }
+
+                if (soCount == 0) {
+                    deleteChildren(stageDir);
+                    runOnUiThread(() -> Toast.makeText(this, "Invalid driver zip: no .so driver library found", Toast.LENGTH_LONG).show());
+                    return;
+                }
+
+                String libName = null;
+                String drvLabel = "";
+                if (metaJsonStr != null && !metaJsonStr.isEmpty()) {
+                    try {
+                        JSONObject jo = new JSONObject(metaJsonStr);
+                        String jl = jo.optString("libraryName", "");
+                        if (!jl.isEmpty()) {
+                            int sl = Math.max(jl.lastIndexOf('/'), jl.lastIndexOf('\\'));
+                            libName = (sl >= 0) ? jl.substring(sl + 1) : jl;
+                        }
+                        String jn = jo.optString("name", "");
+                        String jv = jo.optString("driverVersion", "");
+                        if (!jn.isEmpty() && !jv.isEmpty() && !jn.contains(jv)) drvLabel = jn + " (" + jv + ")";
+                        else if (!jn.isEmpty()) drvLabel = jn;
+                        else if (!jv.isEmpty()) drvLabel = jv;
+                    } catch (Throwable t) {
+                        Log.w(TAG, "meta.json parse warning", t);
+                    }
+                }
+                if (libName == null || !new File(stageDir, libName).isFile()) {
+                    libName = (preferredSo != null) ? preferredSo : fallbackSo;
+                }
+                if (drvLabel.isEmpty()) drvLabel = libName;
+
+                if (!finalDir.exists()) finalDir.mkdirs();
+                deleteChildren(finalDir);
+                File[] extracted = stageDir.listFiles();
+                if (extracted != null) {
+                    for (File f : extracted) {
+                        File dst = new File(finalDir, f.getName());
+                        if (!f.renameTo(dst)) {
+                            try (InputStream in = new java.io.FileInputStream(f);
+                                 FileOutputStream out = new FileOutputStream(dst)) {
+                                byte[] cp = new byte[32768];
+                                int r;
+                                while ((r = in.read(cp)) > 0) out.write(cp, 0, r);
+                            }
+                            f.delete();
+                        }
+                        dst.setReadable(true, false);
+                        dst.setExecutable(true, false);
+                    }
+                }
+                stageDir.delete();
+
+                final String finDirPath = finalDir.getAbsolutePath() + "/";
+                final String finLib = libName;
+                final String finLabel = drvLabel;
+                runOnUiThread(() -> {
+                    customDrvDir = finDirPath;
+                    customDrvLib = finLib;
+                    customDrvName = finLabel;
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString(KEY_DRV_DIR, customDrvDir)
+                        .putString(KEY_DRV_LIB, customDrvLib)
+                        .putString(KEY_DRV_NAME, customDrvName)
+                        .apply();
+                    clearVkPipelineCacheFile();
+                    pushCustomDriverConfig();
+                    driverRestartPending = launched;
+                    refreshDriverLabels();
+                    Toast.makeText(this, launched
+                        ? ("Driver loaded: " + finLabel + " — tap Restart App to apply")
+                        : ("Driver ready: " + finLabel), Toast.LENGTH_LONG).show();
+                });
+            } catch (Exception e) {
+                Log.e(TAG, "Failed to import driver zip", e);
+                deleteChildren(stageDir);
+                runOnUiThread(() -> Toast.makeText(this, "Driver import failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }).start();
+    }
+
+    private void selectTab(int idx) {
+        activeTab = idx;
+        for (int i = 0; i < 4; i++) {
+            boolean sel = (i == idx);
+            if (tabPages[i] != null) tabPages[i].setVisibility(sel ? View.VISIBLE : View.GONE);
+            if (tabBtns[i] != null) {
+                tabBtns[i].setBackground(roundBg(sel ? COL_TAB_ON : COL_TAB_OFF, 7,
+                    sel ? COL_BTN_ON_STRK : 0x33FFFFFF, 1));
+                tabBtns[i].setTextColor(sel ? Color.WHITE : 0xFFB0BEC5);
+            }
+        }
+        if (idx == 3) {
+            float[] snap = null;
+            try { snap = nativeGetPerfSnapshot(); } catch (Throwable ignored) {}
+            updateSystemInfo(snap);
+        }
+    }
+
+    private void setAimMode(int mode) {
+        aimMode = mode;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_AIM_MODE, aimMode).apply();
+        touchView.setCombatOptions(aimMode, showQuickCombo, comboAction);
+        refreshAllMenuUi();
+    }
+
+    private void styleToggleBtn(Button b, boolean selected) {
+        if (b == null) return;
+        b.setBackground(roundBg(selected ? COL_BTN_ON : COL_BTN_OFF, 7,
+            selected ? COL_BTN_ON_STRK : 0x33FFFFFF, 1));
+    }
+
+    private void refreshAllMenuUi() {
+        for (int i = 0; i < FPS_VALUES.length; i++) styleToggleBtn(fpsBtns[i], fpsCap == FPS_VALUES[i]);
+        if (fpsNoteText != null) {
+            if (fpsCap == 0) fpsNoteText.setText("Max: Unlimited FPS (best responsiveness, higher battery use).");
+            else if (fpsCap == 40) fpsNoteText.setText("40 FPS: Exact 3:1 frame pacing on 120Hz screens — super smooth & cool!");
+            else if (fpsCap == 45 || fpsCap == 50) fpsNoteText.setText(fpsCap + " FPS: Great sweet spot for 1080p combat with cooler thermals.");
+            else if (fpsCap == 30) fpsNoteText.setText("30 FPS: Maximum battery life & lowest heat.");
+            else if (fpsCap == 60) fpsNoteText.setText("60 FPS: Classic DMC4 action target.");
+            else fpsNoteText.setText("120 FPS: High-refresh smooth target.");
+        }
+        for (int i = 0; i < THERMAL_LABELS.length; i++) styleToggleBtn(thermalBtns[i], thermalMode == i);
+        if (thermalNoteText != null) {
+            if (thermalMode == 0) thermalNoteText.setText("Cool: 3 worker threads (restart), gentle idle sleep & zero-spin pacing. Pair with 40/50/60 FPS cap for lowest heat!");
+            else if (thermalMode == 1) thermalNoteText.setText("Balanced: 4 worker threads (ideal for Snapdragon & Dimensity), zero combat stall sleep & ADPF pacing.");
+            else thermalNoteText.setText("Max Perf: 5 worker threads (restart), fastest response & 120 FPS ADPF target (warmer).");
+        }
+        for (int i = 0; i < HUD_LABELS.length; i++) styleToggleBtn(hudModeBtns[i], hudMode == i);
+        for (int i = 0; i < HUD_POS_LABELS.length; i++) styleToggleBtn(hudPosBtns[i], hudPos == i);
+        for (int i = 0; i < ANISO_VALUES.length; i++) styleToggleBtn(anisoBtns[i], gfxAniso == ANISO_VALUES[i]);
+        for (int i = 0; i < MIP_VALUES.length; i++) styleToggleBtn(mipBtns[i], gfxMipBias == MIP_VALUES[i]);
+
+        if (audioVolLabel != null) {
+            audioVolLabel.setText(audioVolPct == 0 ? "Volume: Muted (0%)" : ("Volume: " + audioVolPct + "%"));
+        }
+        if (brightLabel != null) {
+            brightLabel.setText(brightPct < 0 ? "Brightness: Auto (System)" : ("Brightness: " + brightPct + "%"));
+        }
+        styleToggleBtn(brightAutoBtn, brightPct < 0);
+
+        styleToggleBtn(styleClassicBtn, controlStyle == 0);
+        styleToggleBtn(styleModernBtn, controlStyle == 1);
+        if (styleModeNote != null) {
+            styleModeNote.setText(controlStyle == 0
+                ? "Classic: standard Xbox A/B/X/Y + LB/RB/LT/RT layout."
+                : "Modern: DMC4 action icons (ATK, STYLE, JUMP, GUN, LOCK, REV, DT) in a right-thumb arc.");
+        }
+
+        styleToggleBtn(aimTradBtn, aimMode == 0);
+        styleToggleBtn(aimToggleBtn, aimMode == 1);
+        styleToggleBtn(aimSlideBtn, aimMode == 2);
+        if (aimModeNote != null) {
+            if (aimMode == 0) aimModeNote.setText("Hold Lock: hold LOCK (RB) while attacking for Stinger / High Time / Dodge.");
+            else if (aimMode == 1) aimModeNote.setText("Toggle Lock: tap LOCK (RB) once to stay locked during combos; tap LOCK again to drop.");
+            else aimModeNote.setText("Slide Lock->Atk: hold LOCK (RB), slide thumb onto ATK/GUN/JUMP, lift to release.");
+        }
+        if (comboRow != null) comboRow.setVisibility(showQuickCombo ? View.VISIBLE : View.GONE);
+        for (int i = 0; i < COMBO_LABELS.length; i++) styleToggleBtn(comboBtns[i], comboAction == i);
+
+        styleToggleBtn(lsFixedBtn, !dynamicLs);
+        styleToggleBtn(lsDynamicBtn, dynamicLs);
+        for (int i = 0; i < CAM_MODE_LABELS.length; i++) styleToggleBtn(camModeBtns[i], camMode == i);
+        if (camModeNote != null) {
+            if (camMode == 0) camModeNote.setText("Right Stick: classic virtual RS thumbstick only.");
+            else if (camMode == 1) camModeNote.setText("Screen Drag (No RS): hides the right analog stick completely — swipe anywhere on open right screen to rotate camera smoothly.");
+            else camModeNote.setText("Stick + Drag: keeps the RS thumbstick visible and also allows swiping open right screen.");
+        }
+
+        if (dragSensLabel != null) {
+            dragSensLabel.setText("Right Screen-Drag Speed: " + dragSensPct + "%");
+            dragSensLabel.setVisibility(camMode != 0 ? View.VISIBLE : View.GONE);
+        }
+        if (dragSensSeek != null) {
+            dragSensSeek.setVisibility(camMode != 0 ? View.VISIBLE : View.GONE);
+        }
+        if (camSensLabel != null) camSensLabel.setText("Camera Sensitivity: " + camSensPct + "%");
+        if (deadzoneLabel != null) deadzoneLabel.setText("Stick Deadzone: " + deadzonePct + "%");
+        if (opacityLabel != null) opacityLabel.setText("Touch Opacity: " + Math.round(ctrlOpacity * 100f) + "%");
+        if (scaleLabel != null) scaleLabel.setText("Touch Button Size: " + Math.round(ctrlScale * 100f) + "%");
+        refreshDriverLabels();
+    }
+
+    private void openMenu() {
+        openMenuTab(activeTab);
+    }
+
+    private void openMenuTab(int tab) {
+        touchView.clearInputs();
+        setEditMode(false);
+        selectTab(tab);
+        refreshAllMenuUi();
+        if (menuBackdrop != null) menuBackdrop.setVisibility(View.VISIBLE);
+    }
+
+    private void closeMenu() {
+        if (menuBackdrop != null) menuBackdrop.setVisibility(View.GONE);
+    }
+
+    private void setEditMode(boolean on) {
+        touchView.setEditMode(on);
+        editBar.setVisibility(on ? View.VISIBLE : View.GONE);
+    }
+
+    private void resetCurrentControlLayout() {
+        ctrlOpacity = 1.0f;
+        ctrlScale = 1.0f;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putFloat(KEY_OPACITY, ctrlOpacity)
+            .putFloat(KEY_SCALE, ctrlScale)
+            .apply();
+        if (opacitySeek != null) opacitySeek.setProgress(85);
+        if (scaleSeek != null) scaleSeek.setProgress(40);
+        touchView.resetLayout(ctrlOpacity, ctrlScale);
+        refreshAllMenuUi();
+        Toast.makeText(this, (controlStyle == 1 ? "Modern" : "Classic") + " control layout reset", Toast.LENGTH_SHORT).show();
     }
 
     private void restartApp() {
@@ -1485,79 +2019,9 @@ public class MainActivity extends NativeActivity {
         System.exit(0);
     }
 
-    private void styleToggleBtn(Button b, boolean selected) {
-        if (b == null) return;
-        b.setBackground(roundBg(selected ? 0xFF0277BD : 0xFF2B3242, 7,
-            selected ? 0xCC81D4FA : 0x44FFFFFF, 1));
-    }
-
-    private void refreshGraphicsUi() {
-        for (int i = 0; i < RES_VALUES.length; i++) styleToggleBtn(resBtns[i], resCapH == RES_VALUES[i]);
-        for (int i = 0; i < SHADOW_VALUES.length; i++) styleToggleBtn(shadowBtns[i], shadowMax == SHADOW_VALUES[i]);
-        for (int i = 0; i < FPS_VALUES.length; i++) styleToggleBtn(fpsBtns[i], fpsCap == FPS_VALUES[i]);
-        for (int i = 0; i < ANISO_VALUES.length; i++) styleToggleBtn(anisoBtns[i], gfxAniso == ANISO_VALUES[i]);
-        for (int i = 0; i < SCREEN_VALUES.length; i++) styleToggleBtn(screenBtns[i], screenMode == SCREEN_VALUES[i]);
-        styleToggleBtn(linearBtn, !gfxNearest);
-        styleToggleBtn(nearestBtn, gfxNearest);
-        styleToggleBtn(lsFixedBtn, !dynamicLs);
-        styleToggleBtn(lsDynamicBtn, dynamicLs);
-        if (fxaaCheckBox != null && fxaaCheckBox.isChecked() != skipFxaa) fxaaCheckBox.setChecked(skipFxaa);
-        if (grainCheckBox != null && grainCheckBox.isChecked() != skipGrain) grainCheckBox.setChecked(skipGrain);
-        if (bloomCheckBox != null && bloomCheckBox.isChecked() != skipBloom) bloomCheckBox.setChecked(skipBloom);
-        if (shBlurCheckBox != null && shBlurCheckBox.isChecked() != skipShadowBlur) shBlurCheckBox.setChecked(skipShadowBlur);
-        if (halfShCheckBox != null && halfShCheckBox.isChecked() != halfRateShadows) halfShCheckBox.setChecked(halfRateShadows);
-        if (halfTexCheckBox != null && halfTexCheckBox.isChecked() != halfResTex) halfTexCheckBox.setChecked(halfResTex);
-        boolean dirty = launched && (resCapH != bootResCapH || shadowMax != bootShadowMax || halfResTex != bootHalfResTex);
-        if (restartBtn != null) restartBtn.setVisibility(dirty ? View.VISIBLE : View.GONE);
-        if (gfxNoteText != null) {
-            if (dirty) {
-                gfxNoteText.setText("Tap 'Apply & Restart App' below to apply Resolution / Shadow / Texture changes.");
-                gfxNoteText.setTextColor(0xFFFFD54F);
-            } else {
-                gfxNoteText.setText("Smart = balanced fill, Zoom = zero stretch. Use WIDE in DMC4 SE Display options.");
-                gfxNoteText.setTextColor(0xFF9E9E9E);
-            }
-        }
-    }
-
-    private void openSettingsMenu() {
-        closeCheatsMenu();
-        closeControlsMenu();
-        touchView.clearInputs();
-        setEditMode(false);
-        fpsCheckBox.setChecked(showFps);
-        refreshGraphicsUi();
-        settingsBackdrop.setVisibility(View.VISIBLE);
-    }
-
-    private void closeSettingsMenu() {
-        settingsBackdrop.setVisibility(View.GONE);
-    }
-
-    private void setEditMode(boolean on) {
-        touchView.setEditMode(on);
-        editBar.setVisibility(on ? View.VISIBLE : View.GONE);
-    }
-
-    private void resetAllControlSettings() {
-        ctrlOpacity = 1.0f;
-        ctrlScale = 1.0f;
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putFloat(KEY_OPACITY, ctrlOpacity)
-            .putFloat(KEY_SCALE, ctrlScale)
-            .apply();
-        opacitySeek.setProgress(85);
-        scaleSeek.setProgress(40);
-        opacityLabel.setText("Touch Opacity: 100%");
-        scaleLabel.setText("Touch Size: 100%");
-        touchView.resetLayout(ctrlOpacity, ctrlScale);
-    }
-
-    private void updateFpsVisibility() {
-        if (fpsText == null) return;
-        fpsText.setVisibility((showFps && launched) ? View.VISIBLE : View.GONE);
-        uiHandler.removeCallbacks(statusPoller);
-        if (launched && resumed) uiHandler.post(statusPoller);
+    private static boolean inArray(int v, int[] arr) {
+        for (int x : arr) if (x == v) return true;
+        return false;
     }
 
     private void showOverlayWhenReady() {
@@ -1579,13 +2043,16 @@ public class MainActivity extends NativeActivity {
         resumed = true;
         showOverlayWhenReady();
         if (!launched) refreshSetupState();
-        updateFpsVisibility();
+        updateHudLayoutAndVisibility();
     }
 
     @Override
     protected void onPause() {
         resumed = false;
         uiHandler.removeCallbacks(statusPoller);
+        if (launched) {
+            try { nativeSaveShaderCache(); } catch (Throwable ignored) {}
+        }
         super.onPause();
     }
 
@@ -1598,47 +2065,96 @@ public class MainActivity extends NativeActivity {
         super.onDestroy();
     }
 
+    // =========================================================================
+    // Game Folder Setup Screen (DMC4 SE GOG)
+    // =========================================================================
     private void buildSetupUi() {
         setupPanel = new LinearLayout(this);
         setupPanel.setOrientation(LinearLayout.VERTICAL);
         setupPanel.setGravity(Gravity.CENTER);
-        setupPanel.setBackgroundColor(0xF2111216);
-        setupPanel.setPadding(64, 36, 64, 36);
+        setupPanel.setBackgroundColor(0xF50E1118);
+        setupPanel.setPadding(dp(36), dp(24), dp(36), dp(24));
         setupPanel.setClickable(true);
 
         TextView title = new TextView(this);
-        title.setText("Resident Evil HD Recomp - Game Folder Setup");
+        title.setText("DEVIL MAY CRY 4 SPECIAL EDITION");
         title.setTextColor(Color.WHITE);
-        title.setTextSize(20f);
+        title.setTextSize(21f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         setupPanel.addView(title);
 
+        TextView sub = new TextView(this);
+        sub.setText("Native ARM64 Static Recompilation · Vulkan (DXVK)");
+        sub.setTextColor(0xFF81D4FA);
+        sub.setTextSize(12.5f);
+        sub.setGravity(Gravity.CENTER);
+        sub.setPadding(0, dp(4), 0, dp(16));
+        setupPanel.addView(sub);
+
         statusText = new TextView(this);
         statusText.setTextColor(0xFFDDDDDD);
-        statusText.setTextSize(14f);
+        statusText.setTextSize(13.5f);
         statusText.setGravity(Gravity.CENTER);
-        statusText.setPadding(0, 20, 0, 24);
+        statusText.setPadding(dp(16), dp(14), dp(16), dp(14));
+        statusText.setBackground(roundBg(COL_PANEL_BG, 10, 0x4481D4FA, 1));
         setupPanel.addView(statusText);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(18);
 
-        permBtn = new Button(this);
-        permBtn.setText("1. Grant Storage Access");
+        permBtn = makeSmallBtn("1. Grant Storage Access", COL_CRIMSON);
+        permBtn.setTextSize(13.5f);
+        permBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
         permBtn.setOnClickListener(v -> requestStoragePermission());
         row.addView(permBtn);
 
-        Button pickBtn = new Button(this);
-        pickBtn.setText("2. Select Game Folder");
+        Button pickBtn = makeSmallBtn("Select DMC4 SE Game Folder", COL_BTN_ON);
+        pickBtn.setTextSize(13.5f);
+        pickBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.leftMargin = dp(10);
         pickBtn.setOnClickListener(v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
             startActivityForResult(i, REQ_TREE);
         });
-        row.addView(pickBtn);
+        row.addView(pickBtn, plp);
 
-        setupPanel.addView(row);
+        setupPanel.addView(row, rlp);
+
+        // Optional Custom Vulkan Driver bar on Setup Screen (before game boot)
+        LinearLayout setupDrvRow = new LinearLayout(this);
+        setupDrvRow.setOrientation(LinearLayout.HORIZONTAL);
+        setupDrvRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams sdlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sdlp.topMargin = dp(14);
+
+        setupDriverText = new TextView(this);
+        setupDriverText.setTextColor(0xFFB0BEC5);
+        setupDriverText.setTextSize(12f);
+        setupDriverText.setPadding(0, 0, dp(10), 0);
+        setupDrvRow.addView(setupDriverText);
+
+        Button setupDrvBtn = makeSmallBtn("Load Vulkan Driver .zip", 0xFF37474F);
+        setupDrvBtn.setOnClickListener(v -> openDriverPicker());
+        setupDrvRow.addView(setupDrvBtn);
+
+        setupDriverResetBtn = makeSmallBtn("Reset", 0xFF6D4C41);
+        LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srlp.leftMargin = dp(6);
+        setupDriverResetBtn.setOnClickListener(v -> resetCustomDriver());
+        setupDrvRow.addView(setupDriverResetBtn, srlp);
+
+        setupPanel.addView(setupDrvRow, sdlp);
+        refreshDriverLabels();
     }
 
     private boolean hasStorageAccess() {
@@ -1679,9 +2195,9 @@ public class MainActivity extends NativeActivity {
     private void refreshSetupState() {
         boolean perm = hasStorageAccess();
         String dir = getSavedDir();
-        boolean hasBhd  = !dir.isEmpty() && new File(dir, "DevilMayCry4SpecialEdition.exe").isFile();
+        boolean hasMain = !dir.isEmpty() && new File(dir, "DevilMayCry4SpecialEdition.exe").isFile();
         boolean hasOrig = !dir.isEmpty() && new File(dir, "orig.exe").isFile();
-        boolean hasExe  = hasBhd || hasOrig;
+        boolean hasExe  = hasMain || hasOrig;
         boolean hasNpc  = !dir.isEmpty() && new File(dir, "nativeDX10").isDirectory();
 
         permBtn.setVisibility(perm ? View.GONE : View.VISIBLE);
@@ -1691,14 +2207,11 @@ public class MainActivity extends NativeActivity {
             touchView.setVisibility(View.VISIBLE);
             if (!launched) {
                 launched = true;
-                bootResCapH = resCapH;
-                bootShadowMax = shadowMax;
-                bootHalfResTex = halfResTex;
-                pushGraphicsOptions();
-                pushCheats();
+                pushCustomDriverConfig();
+                pushAllNativeOptions();
                 Log.i(TAG, "Calling nativeSetGameDir(" + dir + ")");
                 nativeSetGameDir(dir);
-                updateFpsVisibility();
+                updateHudLayoutAndVisibility();
             }
             return;
         }
@@ -1706,11 +2219,11 @@ public class MainActivity extends NativeActivity {
         touchView.setVisibility(View.GONE);
         setupPanel.setVisibility(View.VISIBLE);
         StringBuilder sb = new StringBuilder();
-        sb.append("Copy DevilMayCry4SpecialEdition.exe and nativeDX10/ from your GOG PC install into one folder on your phone.\n");
-        sb.append("Executable unwrap and Vulkan shader conversion happen automatically on first launch (no PC tool needed).\n\n");
+        sb.append("Point to your GOG DRM-free Devil May Cry 4 Special Edition folder\n");
+        sb.append("containing DevilMayCry4SpecialEdition.exe and nativeDX10/.\n\n");
         sb.append(perm   ? "[OK] " : "[MISSING] ").append("All Files Access permission\n");
-        sb.append("Selected folder: ").append(dir.isEmpty() ? "(none)" : dir).append("\n");
-        sb.append(hasExe ? "[OK] " : "[MISSING] ").append(hasOrig && !hasBhd ? "orig.exe\n" : "DevilMayCry4SpecialEdition.exe\n");
+        sb.append("Folder: ").append(dir.isEmpty() ? "(none selected)" : dir).append("\n");
+        sb.append(hasExe ? "[OK] " : "[MISSING] ").append(hasOrig && !hasMain ? "orig.exe\n" : "DevilMayCry4SpecialEdition.exe\n");
         sb.append(hasNpc ? "[OK] " : "[MISSING] ").append("nativeDX10/");
         if (!prepErrorMsg.isEmpty()) {
             sb.append("\n\nERROR: ").append(prepErrorMsg);
@@ -1739,6 +2252,10 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == REQ_DRIVER_ZIP && res == RESULT_OK && data != null && data.getData() != null) {
+            importCustomDriverZip(data.getData());
+            return;
+        }
         if (req == REQ_TREE && res == RESULT_OK && data != null && data.getData() != null) {
             String path = treeUriToPath(data.getData());
             if (!path.isEmpty()) {
@@ -1772,15 +2289,22 @@ public class MainActivity extends NativeActivity {
         return v < lo ? lo : (v > hi ? hi : v);
     }
 
+    private static float applyDeadzone(float v, float dz) {
+        float a = Math.abs(v);
+        if (a <= dz) return 0f;
+        float s = (a - dz) / (1f - dz);
+        return v < 0f ? -s : s;
+    }
+
     private static final class Btn {
         final String key;
         final String label;
         final int mask;
-        final int special; // 0=normal, 1=LT, 2=RT, 3=HIDE, 4=MENU
+        final int special; // 0=normal, 1=LT, 2=RT, 3=HIDE, 4=MENU, 5=COMBO
         final int accent;
         final boolean pill;
-        final float rxFactor, ryFactor; // base size relative to fw/fh (pill) or fh (circle)
-        float nx, ny; // normalized center (0..1)
+        final float rxFactor, ryFactor;
+        float nx, ny;
         float cx, cy, rx, ry;
         boolean pressed;
 
@@ -1803,6 +2327,9 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    // =========================================================================
+    // On-Screen Touch Overlay (Classic Xbox + Modern DMC4 Action Icons + Drag Camera)
+    // =========================================================================
     private static final class TouchOverlayView extends View {
         private final SharedPreferences prefs;
         private final Runnable onMenuClick;
@@ -1829,7 +2356,7 @@ public class MainActivity extends NativeActivity {
             new Btn("b",     "B",     0x2000, 0, 0xFFF44336, false, 0.068f,        0.068f),
             new Btn("x",     "X",     0x4000, 0, 0xFF2196F3, false, 0.068f,        0.068f),
             new Btn("y",     "Y",     0x8000, 0, 0xFFFFC107, false, 0.068f,        0.068f),
-            new Btn("fire",  "FIRE",  0,      5, 0xFFFF5722, false, 0.064f,        0.064f),
+            new Btn("fire",  "COMBO", 0,      5, 0xFFFF5722, false, 0.064f,        0.064f),
         };
 
         private float viewW, viewH;
@@ -1842,18 +2369,41 @@ public class MainActivity extends NativeActivity {
         private boolean editMode = false;
         private boolean haptics = false;
         private boolean dynamicLs = true;
-        private int aimMode = 0; // 0=Traditional, 1=Toggle Aim, 2=Slide Aim->Fire
-        private boolean showQuickFire = false;
-        private boolean qfAimRt = false;
-        private boolean qfBtnX = false;
-        private int aimLockKind = 0;  // 0=off, 1=RB locked, 2=RT locked (Toggle Aim)
-        private int slideAimPid = -1; // active pointer holding Aim during Slide Aim->Fire
-        private int slideAimKind = 0; // 1=RB, 2=RT
+
+        // Combat helpers
+        private int aimMode = 0;        // 0=Hold, 1=Toggle, 2=Slide
+        private boolean showQuickCombo = false;
+        private int comboAction = 0;    // 0=Lock+ATK(Y), 1=Lock+GUN(X), 2=Lock+STYLE(B)
+        private int aimLockKind = 0;    // 0=off, 1=RB locked, 2=RT locked
+        private int slideAimPid = -1;
+        private int slideAimKind = 0;
+
+        // Camera & stick tuning + Screen-Drag Camera (replaces RS when camMode == 1)
+        private int camMode = 1; // 0=Right Stick, 1=Screen Drag (Hide RS), 2=Both
+        private float camSens = 1.0f;
+        private float camDragSens = 1.5f;
+        private boolean invertCamY = false;
+        private float deadzone = 0.08f;
+        private int camDragPid = -1;
+        private float camDragLastX, camDragLastY;
+        private long camDragLastMs = 0L;
+        private float camDragOutX, camDragOutY;
+        private final Runnable camDragDecay = () -> {
+            if (camDragOutX != 0f || camDragOutY != 0f) {
+                camDragOutX = 0f;
+                camDragOutY = 0f;
+                pushState();
+            }
+        };
+
+        private boolean showRsStick() { return camMode != 1; }
+        private boolean allowScreenDrag() { return camMode != 0; }
+
         private float dynLsX, dynLsY;
         private float opacity = 1.0f;
         private float scale = 1.0f;
 
-        // Drag state for Edit Mode: -1=none, -2=LS, -3=RS, -4=DPAD, >=0=btns[i]
+        // Edit drag state: -1=none, -2=LS, -3=RS, -4=DPAD, >=0=btns[i]
         private int dragTarget = -1;
         private int dragPid = -1;
         private float dragOffX, dragOffY;
@@ -1910,14 +2460,33 @@ public class MainActivity extends NativeActivity {
             invalidate();
         }
 
-        void setAimOptions(int mode, boolean quickFire, boolean aimRt, boolean btnX) {
+        void setCombatOptions(int mode, boolean quickCombo, int comboAct) {
             aimMode = mode;
-            showQuickFire = quickFire;
-            qfAimRt = aimRt;
-            qfBtnX = btnX;
+            showQuickCombo = quickCombo;
+            comboAction = comboAct;
             if (aimMode != 1) aimLockKind = 0;
             if (aimMode != 2) { slideAimPid = -1; slideAimKind = 0; }
             pushState();
+            invalidate();
+        }
+
+        void setCameraTuning(int mode, float sens, float dragSens, boolean invY, float dz) {
+            camMode = Math.max(0, Math.min(2, mode));
+            camSens = clamp(sens, 0.25f, 3.0f);
+            camDragSens = clamp(dragSens, 0.50f, 5.0f);
+            invertCamY = invY;
+            deadzone = clamp(dz, 0f, 0.35f);
+            if (!allowScreenDrag() && camDragPid != -1) {
+                camDragPid = -1;
+                camDragOutX = camDragOutY = 0f;
+                removeCallbacks(camDragDecay);
+                pushState();
+            }
+            if (!showRsStick() && rsPid != -1) {
+                rsPid = -1;
+                rsValX = rsValY = 0f;
+                pushState();
+            }
             invalidate();
         }
 
@@ -1940,8 +2509,9 @@ public class MainActivity extends NativeActivity {
         }
 
         void clearInputs() {
-            lsPid = rsPid = -1;
-            lsValX = lsValY = rsValX = rsValY = 0;
+            lsPid = rsPid = camDragPid = -1;
+            lsValX = lsValY = rsValX = rsValY = camDragOutX = camDragOutY = 0;
+            removeCallbacks(camDragDecay);
             dpadMask = 0;
             aimLockKind = 0;
             slideAimPid = -1;
@@ -1988,7 +2558,7 @@ public class MainActivity extends NativeActivity {
                 btns[11].nx = 0.745f; btns[11].ny = 0.62f; // B -> STYLE / BUSTER
                 btns[12].nx = 0.835f; btns[12].ny = 0.48f; // X -> GUN
                 btns[13].nx = 0.875f; btns[13].ny = 0.73f; // Y -> ATK (Big Primary Sword)
-                btns[14].nx = 0.745f; btns[14].ny = 0.42f; // FIRE (Lock+Atk combo)
+                btns[14].nx = 0.745f; btns[14].ny = 0.42f; // COMBO (Lock+Action)
                 return;
             }
             lsNx = 0.13f; lsNy = 0.56f;
@@ -2011,7 +2581,7 @@ public class MainActivity extends NativeActivity {
             btns[11].nx = abX + spX; btns[11].ny = abY;       // B
             btns[12].nx = abX - spX; btns[12].ny = abY;       // X
             btns[13].nx = abX;       btns[13].ny = abY - spY; // Y
-            btns[14].nx = abX - spX * 1.15f; btns[14].ny = abY - spY * 1.15f; // FIRE (Quick-Fire)
+            btns[14].nx = abX - spX * 1.15f; btns[14].ny = abY - spY * 1.15f; // COMBO
         }
 
         private void loadSavedPositions(float fw, float fh) {
@@ -2044,7 +2614,6 @@ public class MainActivity extends NativeActivity {
         }
 
         private boolean isModernCircle(int i) {
-            // In Modern Action Icons mode, LT/LB/RB/RT/R3 and face buttons are circular action icons
             return controlStyle == 1 && (i <= 3 || i == 9 || i >= 10);
         }
 
@@ -2063,12 +2632,12 @@ public class MainActivity extends NativeActivity {
                 Btn b = btns[i];
                 if (isModernCircle(i)) {
                     float mult = 0.068f;
-                    if (i == 13) mult = 0.094f;      // Y -> Big primary ATK (Sword)
-                    else if (i == 10 || i == 11 || i == 12) mult = 0.070f; // JUMP, STYLE, GUN
-                    else if (i == 2) mult = 0.068f;  // RB -> LOCK (Target)
-                    else if (i == 0 || i == 1 || i == 3) mult = 0.060f; // REV, DT, SWAP
-                    else if (i == 9) mult = 0.050f;  // R3 -> CAM
-                    else if (i == 14) mult = 0.062f; // FIRE combo
+                    if (i == 13) mult = 0.094f;
+                    else if (i == 10 || i == 11 || i == 12) mult = 0.070f;
+                    else if (i == 2) mult = 0.068f;
+                    else if (i == 0 || i == 1 || i == 3) mult = 0.060f;
+                    else if (i == 9) mult = 0.050f;
+                    else if (i == 14) mult = 0.062f;
                     float r = mult * viewH * scale;
                     b.rx = r;
                     b.ry = r;
@@ -2100,22 +2669,44 @@ public class MainActivity extends NativeActivity {
                 if (b.special == 1) lt = 255;
                 else if (b.special == 2) rt = 255;
                 else if (b.special == 5) {
-                    if (showQuickFire) {
-                        if (qfAimRt) rt = 255; else mask |= 0x0200; // RB
-                        mask |= (qfBtnX ? 0x4000 : 0x1000);         // X or A
+                    if (showQuickCombo) {
+                        mask |= 0x0200; // RB (Lock-On)
+                        if (comboAction == 0) mask |= 0x8000;      // Y (ATK / Sword)
+                        else if (comboAction == 1) mask |= 0x4000; // X (GUN)
+                        else mask |= 0x2000;                       // B (STYLE / Buster)
                     }
                 } else if (b.special == 0) mask |= b.mask;
             }
             if (aimMode == 1) {
-                if (aimLockKind == 1) mask |= 0x0200; // RB locked
-                else if (aimLockKind == 2) rt = 255;  // RT locked
+                if (aimLockKind == 1) mask |= 0x0200;
+                else if (aimLockKind == 2) rt = 255;
             } else if (aimMode == 2 && slideAimPid != -1) {
-                if (slideAimKind == 1) mask |= 0x0200; // RB slide-held
-                else if (slideAimKind == 2) rt = 255;  // RT slide-held
+                if (slideAimKind == 1) mask |= 0x0200;
+                else if (slideAimKind == 2) rt = 255;
             }
+
+            float lx = applyDeadzone(lsValX, deadzone);
+            float ly = applyDeadzone(-lsValY, deadzone);
+            float rxRaw = (rsPid != -1) ? applyDeadzone(rsValX, deadzone) * camSens : camDragOutX;
+            float ryRaw = (rsPid != -1) ? applyDeadzone(-rsValY, deadzone) * camSens : camDragOutY;
+            if (invertCamY) ryRaw = -ryRaw;
+            float rx = clamp(rxRaw, -1f, 1f);
+            float ry = clamp(ryRaw, -1f, 1f);
+
             MainActivity.nativeSetTouchState(mask, lt, rt,
-                (int)(lsValX * 32767f), (int)(-lsValY * 32767f),
-                (int)(rsValX * 32767f), (int)(-rsValY * 32767f));
+                (int)(lx * 32767f), (int)(ly * 32767f),
+                (int)(rx * 32767f), (int)(ry * 32767f));
+        }
+
+        private boolean hitAnyControl(float x, float y) {
+            if (Math.hypot(x - dpX, y - dpY) <= dpR * 1.25f) return true;
+            if (showRsStick() && Math.hypot(x - rsX, y - rsY) <= rsR * 1.25f) return true;
+            if (!dynamicLs && Math.hypot(x - lsX, y - lsY) <= lsR * 1.25f) return true;
+            for (Btn b : btns) {
+                if (b.special == 5 && !showQuickCombo) continue;
+                if (b.hit(x, y)) return true;
+            }
+            return false;
         }
 
         private boolean handleEditTouch(MotionEvent e) {
@@ -2124,7 +2715,7 @@ public class MainActivity extends NativeActivity {
                 float x = e.getX(idx), y = e.getY(idx);
                 dragTarget = -1;
                 for (int i = btns.length - 1; i >= 0; i--) {
-                    if (btns[i].special == 5 && !showQuickFire) continue;
+                    if (btns[i].special == 5 && !showQuickCombo) continue;
                     if (btns[i].hit(x, y)) {
                         dragTarget = i;
                         dragOffX = btns[i].cx - x;
@@ -2135,7 +2726,7 @@ public class MainActivity extends NativeActivity {
                 if (dragTarget == -1) {
                     if (Math.hypot(x - lsX, y - lsY) <= lsR * 1.15f) {
                         dragTarget = -2; dragOffX = lsX - x; dragOffY = lsY - y;
-                    } else if (Math.hypot(x - rsX, y - rsY) <= rsR * 1.15f) {
+                    } else if (showRsStick() && Math.hypot(x - rsX, y - rsY) <= rsR * 1.15f) {
                         dragTarget = -3; dragOffX = rsX - x; dragOffY = rsY - y;
                     } else if (Math.hypot(x - dpX, y - dpY) <= dpR * 1.15f) {
                         dragTarget = -4; dragOffX = dpX - x; dragOffY = dpY - y;
@@ -2198,7 +2789,6 @@ public class MainActivity extends NativeActivity {
                     } else if (btns[3].hit(x, y)) {
                         aimLockKind = (aimLockKind == 2) ? 0 : 2;
                     } else if (btns[7].hit(x, y)) {
-                        // Pressing START (Pause) drops Toggle Lock-On (keep locked during Sword/Style/Jump combos!)
                         aimLockKind = 0;
                     }
                 } else if (aimMode == 2 && slideAimPid == -1) {
@@ -2210,40 +2800,49 @@ public class MainActivity extends NativeActivity {
                         slideAimKind = 2;
                     }
                 }
+                float dragSplitX = showRsStick() ? (viewW * 0.50f) : (viewW * 0.42f);
                 if (dynamicLs) {
-                    if (rsPid == -1 && Math.hypot(x - rsX, y - rsY) <= rsR * 1.25f) {
+                    if (showRsStick() && rsPid == -1 && Math.hypot(x - rsX, y - rsY) <= rsR * 1.25f) {
                         rsPid = pid;
-                    } else if (lsPid == -1 && x < viewW * 0.5f) {
-                        boolean hitOther = Math.hypot(x - dpX, y - dpY) <= dpR * 1.25f;
-                        if (!hitOther) {
-                            for (Btn b : btns) {
-                                if (b.special == 5 && !showQuickFire) continue;
-                                if (b.special != 3 && b.special != 4 && b.hit(x, y)) {
-                                    hitOther = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!hitOther) {
-                            dynLsX = x;
-                            dynLsY = y;
-                            lsPid = pid;
-                            lsValX = 0;
-                            lsValY = 0;
-                        }
+                    } else if (lsPid == -1 && x < dragSplitX && !hitAnyControl(x, y)) {
+                        dynLsX = x;
+                        dynLsY = y;
+                        lsPid = pid;
+                        lsValX = 0;
+                        lsValY = 0;
+                    } else if (allowScreenDrag() && camDragPid == -1 && x >= dragSplitX && !hitAnyControl(x, y)) {
+                        camDragPid = pid;
+                        camDragLastX = x;
+                        camDragLastY = y;
+                        camDragLastMs = e.getEventTime();
+                        camDragOutX = camDragOutY = 0f;
                     }
                 } else {
                     if (lsPid == -1 && Math.hypot(x - lsX, y - lsY) <= lsR * 1.25f) lsPid = pid;
-                    else if (rsPid == -1 && Math.hypot(x - rsX, y - rsY) <= rsR * 1.25f) rsPid = pid;
+                    else if (showRsStick() && rsPid == -1 && Math.hypot(x - rsX, y - rsY) <= rsR * 1.25f) rsPid = pid;
+                    else if (allowScreenDrag() && camDragPid == -1 && x >= dragSplitX && !hitAnyControl(x, y)) {
+                        camDragPid = pid;
+                        camDragLastX = x;
+                        camDragLastY = y;
+                        camDragLastMs = e.getEventTime();
+                        camDragOutX = camDragOutY = 0f;
+                    }
                 }
             } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_POINTER_UP || act == MotionEvent.ACTION_CANCEL) {
                 if (act == MotionEvent.ACTION_CANCEL) {
-                    lsPid = rsPid = -1;
+                    lsPid = rsPid = camDragPid = -1;
+                    camDragOutX = camDragOutY = 0f;
+                    removeCallbacks(camDragDecay);
                     slideAimPid = -1;
                     slideAimKind = 0;
                 } else {
                     if (pid == lsPid) { lsPid = -1; lsValX = lsValY = 0; }
                     if (pid == rsPid) { rsPid = -1; rsValX = rsValY = 0; }
+                    if (pid == camDragPid) {
+                        camDragPid = -1;
+                        camDragOutX = camDragOutY = 0f;
+                        removeCallbacks(camDragDecay);
+                    }
                     if (pid == slideAimPid) { slideAimPid = -1; slideAimKind = 0; }
                 }
             }
@@ -2251,8 +2850,9 @@ public class MainActivity extends NativeActivity {
             for (Btn b : btns) b.pressed = false;
             dpadMask = 0;
             int skipIdx = (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_POINTER_UP) ? idx : -1;
-            if (act == MotionEvent.ACTION_CANCEL) { lsValX = lsValY = rsValX = rsValY = 0; }
-            else {
+            if (act == MotionEvent.ACTION_CANCEL) {
+                lsValX = lsValY = rsValX = rsValY = camDragOutX = camDragOutY = 0;
+            } else {
                 for (int i = 0; i < e.getPointerCount(); i++) {
                     if (i == skipIdx) continue;
                     int p = e.getPointerId(i); float x = e.getX(i), y = e.getY(i);
@@ -2268,6 +2868,25 @@ public class MainActivity extends NativeActivity {
                         if (d > rsR) { dx = dx * rsR / d; dy = dy * rsR / d; }
                         rsValX = dx / rsR; rsValY = dy / rsR; continue;
                     }
+                    if (p == camDragPid) {
+                        float dx = x - camDragLastX;
+                        float dy = y - camDragLastY;
+                        long evMs = e.getEventTime();
+                        float dtSec = clamp((evMs - camDragLastMs) * 0.001f, 0.005f, 0.045f);
+                        camDragLastX = x;
+                        camDragLastY = y;
+                        camDragLastMs = evMs;
+                        float normH = Math.max(360f, viewH);
+                        // Refresh-rate & DPI independent velocity -> snappy mobile action camera feel
+                        float dragMul = 0.75f * camDragSens * camSens;
+                        float tx = clamp(((dx / normH) / dtSec) * dragMul, -1f, 1f);
+                        float ty = clamp(((-dy / normH) / dtSec) * dragMul, -1f, 1f);
+                        camDragOutX = camDragOutX * 0.30f + tx * 0.70f;
+                        camDragOutY = camDragOutY * 0.30f + ty * 0.70f;
+                        removeCallbacks(camDragDecay);
+                        postDelayed(camDragDecay, 45);
+                        continue;
+                    }
                     float ddx = x - dpX, ddy = y - dpY;
                     double dd = Math.hypot(ddx, ddy);
                     if (dd <= dpR * 1.25f && dd >= dpR * 0.20f) {
@@ -2278,12 +2897,11 @@ public class MainActivity extends NativeActivity {
                         continue;
                     }
                     for (Btn b : btns) {
-                        if (b.special == 5 && !showQuickFire) continue;
+                        if (b.special == 5 && !showQuickCombo) continue;
                         if (b.special != 3 && b.special != 4 && b.hit(x, y)) {
                             if (haptics && (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN) && i == idx) {
                                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                             }
-                            // In Toggle Aim mode, RB/RT are driven by aimLockKind so tapping off releases immediately
                             if (aimMode == 1 && (b == btns[2] || b == btns[3])) continue;
                             b.pressed = true;
                         }
@@ -2331,18 +2949,18 @@ public class MainActivity extends NativeActivity {
 
         private int modernAccent(int i) {
             switch (i) {
-            case 0:  return 0xFFFF9100; // LT -> REV (Exceed Flame Orange)
-            case 1:  return 0xFFAB47BC; // LB -> DT (Devil Trigger Violet)
-            case 2:  return 0xFFFF7043; // RB -> LOCK (Target Coral-Red)
-            case 3:  return 0xFF26C6DA; // RT -> SWAP (Weapon Switch Cyan)
-            case 4:  return 0xFFFFD54F; // BACK -> TAUNT (Gold)
+            case 0:  return 0xFFFF9100; // LT -> REV
+            case 1:  return 0xFFAB47BC; // LB -> DT
+            case 2:  return 0xFFFF7043; // RB -> LOCK
+            case 3:  return 0xFF26C6DA; // RT -> SWAP
+            case 4:  return 0xFFFFD54F; // BACK -> TAUNT
             case 7:  return 0xFFB0BEC5; // START -> PAUSE
-            case 9:  return 0xFF90CAF9; // R3 -> CAM Reset
-            case 10: return 0xFF26A69A; // A -> JUMP (Emerald-Teal)
-            case 11: return 0xFF29B6F6; // B -> STYLE / BUSTER (Devil Bringer Blue)
-            case 12: return 0xFFFFB300; // X -> GUN (Gold)
-            case 13: return 0xFFE53935; // Y -> ATK / SWORD (Crimson)
-            case 14: return 0xFFFF5722; // FIRE combo
+            case 9:  return 0xFF90CAF9; // R3 -> CAM
+            case 10: return 0xFF26A69A; // A -> JUMP
+            case 11: return 0xFF29B6F6; // B -> STYLE
+            case 12: return 0xFFFFB300; // X -> GUN
+            case 13: return 0xFFE53935; // Y -> ATK
+            case 14: return 0xFFFF5722; // COMBO
             default: return btns[i].accent;
             }
         }
@@ -2360,7 +2978,7 @@ public class MainActivity extends NativeActivity {
             case 11: return "STYLE";
             case 12: return "GUN";
             case 13: return "ATK";
-            case 14: return "COMBO";
+            case 14: return comboAction == 0 ? "STING" : (comboAction == 1 ? "L+GUN" : "SNATCH");
             default: return btns[i].label;
             }
         }
@@ -2371,23 +2989,21 @@ public class MainActivity extends NativeActivity {
             iconPaint.setStrokeWidth(Math.max(2.6f, s * 0.14f));
             iconPath.reset();
             switch (i) {
-            case 13: { // Y -> Sword / Melee Attack (diagonal greatsword with crossguard)
+            case 13: { // Sword / ATK
                 iconPath.moveTo(cx - s * 0.58f, cy + s * 0.55f);
                 iconPath.lineTo(cx + s * 0.58f, cy - s * 0.58f);
                 iconPath.lineTo(cx + s * 0.25f, cy - s * 0.58f);
                 iconPath.moveTo(cx + s * 0.58f, cy - s * 0.58f);
                 iconPath.lineTo(cx + s * 0.58f, cy - s * 0.22f);
-                // Crossguard
                 iconPath.moveTo(cx - s * 0.48f, cy + s * 0.12f);
                 iconPath.lineTo(cx - s * 0.08f, cy + s * 0.52f);
                 c.drawPath(iconPath, iconPaint);
-                // Secondary slash arc
                 rf.set(cx - s * 0.68f, cy - s * 0.65f, cx + s * 0.65f, cy + s * 0.65f);
                 iconPaint.setStrokeWidth(Math.max(2.0f, s * 0.09f));
                 c.drawArc(rf, -55f, 95f, false, iconPaint);
                 break;
             }
-            case 10: { // A -> Jump (double upward wing chevron)
+            case 10: { // Jump
                 iconPath.moveTo(cx - s * 0.55f, cy + s * 0.10f);
                 iconPath.lineTo(cx, cy - s * 0.45f);
                 iconPath.lineTo(cx + s * 0.55f, cy + s * 0.10f);
@@ -2397,7 +3013,7 @@ public class MainActivity extends NativeActivity {
                 c.drawPath(iconPath, iconPaint);
                 break;
             }
-            case 11: { // B -> Style / Devil Bringer (3-claw slash / energy burst)
+            case 11: { // Style / Devil Bringer
                 iconPath.moveTo(cx - s * 0.50f, cy + s * 0.45f);
                 iconPath.quadTo(cx - s * 0.35f, cy - s * 0.15f, cx - s * 0.12f, cy - s * 0.55f);
                 iconPath.moveTo(cx - s * 0.18f, cy + s * 0.52f);
@@ -2407,7 +3023,7 @@ public class MainActivity extends NativeActivity {
                 c.drawPath(iconPath, iconPaint);
                 break;
             }
-            case 12: { // X -> Gun / Shoot (pistol silhouette + muzzle spark)
+            case 12: { // Gun
                 iconPath.moveTo(cx - s * 0.55f, cy - s * 0.10f);
                 iconPath.lineTo(cx + s * 0.45f, cy - s * 0.10f);
                 iconPath.lineTo(cx + s * 0.45f, cy + s * 0.14f);
@@ -2417,13 +3033,12 @@ public class MainActivity extends NativeActivity {
                 iconPath.lineTo(cx - s * 0.40f, cy + s * 0.10f);
                 iconPath.close();
                 c.drawPath(iconPath, iconPaint);
-                // Muzzle flash rays
                 c.drawLine(cx + s * 0.58f, cy - s * 0.02f, cx + s * 0.72f, cy - s * 0.02f, iconPaint);
                 c.drawLine(cx + s * 0.54f, cy - s * 0.24f, cx + s * 0.66f, cy - s * 0.34f, iconPaint);
                 c.drawLine(cx + s * 0.54f, cy + s * 0.20f, cx + s * 0.66f, cy + s * 0.30f, iconPaint);
                 break;
             }
-            case 2: { // RB -> Lock-On / Target Reticle
+            case 2: { // Lock-On
                 c.drawCircle(cx, cy, s * 0.44f, iconPaint);
                 c.drawLine(cx, cy - s * 0.68f, cx, cy - s * 0.28f, iconPaint);
                 c.drawLine(cx, cy + s * 0.28f, cx, cy + s * 0.68f, iconPaint);
@@ -2433,7 +3048,7 @@ public class MainActivity extends NativeActivity {
                 c.drawCircle(cx, cy, Math.max(2.5f, s * 0.12f), iconPaint);
                 break;
             }
-            case 0: { // LT -> Exceed / Rev (lightning flame bolt)
+            case 0: { // Exceed / Rev
                 iconPath.moveTo(cx + s * 0.18f, cy - s * 0.62f);
                 iconPath.lineTo(cx - s * 0.35f, cy + s * 0.05f);
                 iconPath.lineTo(cx + s * 0.06f, cy + s * 0.05f);
@@ -2444,7 +3059,7 @@ public class MainActivity extends NativeActivity {
                 c.drawPath(iconPath, iconPaint);
                 break;
             }
-            case 1: { // LB -> Devil Trigger (demon horns / wings V-emblem)
+            case 1: { // Devil Trigger
                 iconPath.moveTo(cx - s * 0.58f, cy - s * 0.45f);
                 iconPath.quadTo(cx - s * 0.48f, cy + s * 0.10f, cx, cy + s * 0.52f);
                 iconPath.quadTo(cx + s * 0.48f, cy + s * 0.10f, cx + s * 0.58f, cy - s * 0.45f);
@@ -2454,7 +3069,7 @@ public class MainActivity extends NativeActivity {
                 c.drawPath(iconPath, iconPaint);
                 break;
             }
-            case 3: { // RT -> Weapon Swap (opposite arrows)
+            case 3: { // Swap
                 iconPath.moveTo(cx - s * 0.48f, cy - s * 0.18f);
                 iconPath.lineTo(cx + s * 0.48f, cy - s * 0.18f);
                 iconPath.lineTo(cx + s * 0.22f, cy - s * 0.44f);
@@ -2464,7 +3079,7 @@ public class MainActivity extends NativeActivity {
                 c.drawPath(iconPath, iconPaint);
                 break;
             }
-            case 9: { // R3 -> Camera Reset (eye / lens)
+            case 9: { // Cam Reset
                 iconPath.moveTo(cx - s * 0.60f, cy);
                 iconPath.quadTo(cx, cy - s * 0.52f, cx + s * 0.60f, cy);
                 iconPath.quadTo(cx, cy + s * 0.52f, cx - s * 0.60f, cy);
@@ -2472,7 +3087,7 @@ public class MainActivity extends NativeActivity {
                 c.drawCircle(cx, cy, s * 0.20f, iconPaint);
                 break;
             }
-            case 14: { // FIRE / Combo (lock + spark)
+            case 14: { // Combo
                 c.drawCircle(cx, cy, s * 0.42f, iconPaint);
                 c.drawLine(cx - s * 0.55f, cy - s * 0.55f, cx + s * 0.55f, cy + s * 0.55f, iconPaint);
                 c.drawLine(cx + s * 0.55f, cy - s * 0.55f, cx - s * 0.55f, cy + s * 0.55f, iconPaint);
@@ -2487,7 +3102,7 @@ public class MainActivity extends NativeActivity {
         protected void onDraw(Canvas c) {
             for (int i = 0; i < btns.length; i++) {
                 Btn b = btns[i];
-                if (b.special == 5 && !showQuickFire) continue;
+                if (b.special == 5 && !showQuickCombo) continue;
                 if (hidden && b.special != 3 && b.special != 4) continue;
                 boolean sel = editMode && dragTarget == i;
                 boolean aimHeld = (!editMode && !hidden) && (
@@ -2503,7 +3118,6 @@ public class MainActivity extends NativeActivity {
                 int aStrk = (hidden && (b.special == 3 || b.special == 4)) ? 110 : scaledAlpha(baseStrk);
 
                 if (modernCircle) {
-                    // Sleek translucent obsidian glass core + glowing colored outer ring + vector icon + small label
                     int coreR = active ? Color.red(accent) : 16;
                     int coreG = active ? Color.green(accent) : 20;
                     int coreB = active ? Color.blue(accent) : 32;
@@ -2514,7 +3128,6 @@ public class MainActivity extends NativeActivity {
                     c.drawCircle(b.cx, b.cy, b.rx, fill);
                     c.drawCircle(b.cx, b.cy, b.rx, stroke);
 
-                    // Subtle inner glow ring when pressed or on primary ATK
                     if (active || i == 13) {
                         stroke.setStrokeWidth(1.6f);
                         stroke.setColor(Color.argb(scaledAlpha(active ? 190 : 95), 255, 255, 255));
@@ -2542,7 +3155,7 @@ public class MainActivity extends NativeActivity {
                         text.setTextSize(b.ry * 0.86f);
                     } else {
                         c.drawCircle(b.cx, b.cy, b.rx, fill); c.drawCircle(b.cx, b.cy, b.rx, stroke);
-                        text.setTextSize(b.special == 5 ? b.rx * 0.62f : b.rx * 0.95f);
+                        text.setTextSize(b.special == 5 ? b.rx * 0.56f : b.rx * 0.95f);
                     }
                     text.setColor(Color.argb(Math.min(255, aStrk + 25), 255, 255, 255));
                     String lbl = (b.special == 3 && hidden) ? "PAD" : (aimHeld ? "LOCK" : (controlStyle == 1 ? modernLabel(i) : b.label));
@@ -2555,7 +3168,9 @@ public class MainActivity extends NativeActivity {
                 } else if (lsPid != -1) {
                     drawStick(c, dynLsX, dynLsY, lsR, lsValX, lsValY, controlStyle == 1 ? "MOVE" : "LS", false);
                 }
-                drawStick(c, rsX, rsY, rsR, rsValX, rsValY, controlStyle == 1 ? "CAM" : "RS", editMode && dragTarget == -3);
+                if (showRsStick()) {
+                    drawStick(c, rsX, rsY, rsR, rsValX, rsValY, controlStyle == 1 ? "CAM" : "RS", editMode && dragTarget == -3);
+                }
                 drawDpad(c, editMode && dragTarget == -4);
             }
         }
